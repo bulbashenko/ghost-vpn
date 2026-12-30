@@ -35,6 +35,7 @@ type Conn struct {
 	// onStream is called when the peer opens a new stream. If nil, new
 	// streams from the peer are rejected.
 	onStream func(*Stream)
+	handlers int // running onStream calls, guarded by streamMu
 
 	done     chan struct{}
 	closeErr error
@@ -165,6 +166,9 @@ func (c *Conn) SendPadding(n int) error {
 	})
 }
 
+// maxStreams bounds the streams a peer can hold open. The client uses one.
+const maxStreams = 64
+
 // Close terminates the connection and all streams.
 func (c *Conn) Close() error {
 	c.closeOnce.Do(func() {
@@ -209,12 +213,31 @@ func (c *Conn) dispatch(f *Frame) {
 
 	case TypeStreamOpen:
 		c.streamMu.Lock()
+		// Close has already delivered EOF to the streams it saw; a later one
+		// would leave its handler reading forever.
+		select {
+		case <-c.done:
+			c.streamMu.Unlock()
+			return
+		default:
+		}
+		// Count handlers too: the peer can close a stream long before its
+		// handler returns, for example while its last write is blocked.
+		_, dup := c.streams[f.StreamID]
+		if dup || c.onStream == nil || len(c.streams) >= maxStreams || c.handlers >= maxStreams {
+			c.streamMu.Unlock()
+			return
+		}
+		c.handlers++
 		s := newStream(f.StreamID, c)
 		c.streams[f.StreamID] = s
 		c.streamMu.Unlock()
-		if c.onStream != nil {
-			go c.onStream(s)
-		}
+		go func() {
+			c.onStream(s)
+			c.streamMu.Lock()
+			c.handlers--
+			c.streamMu.Unlock()
+		}()
 
 	case TypeStreamClose:
 		c.streamMu.Lock()
