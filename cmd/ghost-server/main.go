@@ -345,7 +345,7 @@ type pipeReadWriter struct {
 }
 
 func (p *pipeReadWriter) Read(b []byte) (int, error)  { return p.r.Read(b) }
-func (p *pipeReadWriter) Write(b []byte) (int, error)  { return p.w.Write(b) }
+func (p *pipeReadWriter) Write(b []byte) (int, error) { return p.w.Write(b) }
 func (p *pipeReadWriter) Close() error {
 	if c, ok := p.r.(io.Closer); ok {
 		c.Close()

@@ -36,8 +36,8 @@ type Conn struct {
 	// streams from the peer are rejected.
 	onStream func(*Stream)
 
-	done     chan struct{}
-	closeErr error
+	done      chan struct{}
+	closeErr  error
 	closeOnce sync.Once
 
 	// lastPongUnix is updated (atomically) whenever a PING echo arrives.

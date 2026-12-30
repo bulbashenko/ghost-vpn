@@ -5,13 +5,14 @@
 // to a local TUN interface.
 //
 // Connection rotation:
-//   The client periodically rebuilds the underlying TCP/TLS connection
-//   (interval ~ ConnLifetimeSec ± 30%) so that the wire pattern matches
-//   real browsers (many short HTTP/2 connections) rather than a single
-//   long-lived flow (the textbook VPN signal exploited by ТСПУ ML
-//   classifiers). Migration is hitless: a new connection is established
-//   and TUN traffic is atomically switched to it before the old one
-//   closes.
+//
+//	The client periodically rebuilds the underlying TCP/TLS connection
+//	(interval ~ ConnLifetimeSec ± 30%) so that the wire pattern matches
+//	real browsers (many short HTTP/2 connections) rather than a single
+//	long-lived flow (the textbook VPN signal exploited by ТСПУ ML
+//	classifiers). Migration is hitless: a new connection is established
+//	and TUN traffic is atomically switched to it before the old one
+//	closes.
 package main
 
 import (

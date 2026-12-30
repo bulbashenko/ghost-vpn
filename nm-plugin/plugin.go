@@ -42,18 +42,18 @@ const (
 	stateStopped  = uint32(7)
 
 	// NM VPN failure reasons.
-	failureUnknown      = uint32(0)
+	failureUnknown       = uint32(0)
 	failureConnectFailed = uint32(2)
 )
 
 // Plugin holds runtime state shared across D-Bus calls.
 type Plugin struct {
-	log        *slog.Logger
-	conn       *dbus.Conn
-	mu         sync.Mutex
-	state      uint32
-	proc       *exec.Cmd
-	cfgTmp     string
+	log         *slog.Logger
+	conn        *dbus.Conn
+	mu          sync.Mutex
+	state       uint32
+	proc        *exec.Cmd
+	cfgTmp      string
 	cancelWatch context.CancelFunc // cancels the watchTunAndReport goroutine
 }
 
