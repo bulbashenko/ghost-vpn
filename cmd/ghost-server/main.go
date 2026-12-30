@@ -133,6 +133,10 @@ func main() {
 	// on dev.Read() and ~50% of packets for each client land in the wrong
 	// session when multiple clients are connected simultaneously.
 	tunRouter := tun.NewTunRouter(tunDev)
+	if err := tunRouter.SetAddressPolicy(cfg.TUN.Address, cfg.ClientIPs); err != nil {
+		logger.Error("client addresses", "error", err)
+		os.Exit(1)
+	}
 
 	// Enable IP forwarding and NAT.
 	subnet, err := tun.SubnetFromAddress(cfg.TUN.Address)
@@ -167,29 +171,15 @@ func main() {
 	}
 	closeSession := func(s *serverSession) {
 		s.closeOnce.Do(func() {
-			if s.shaperL5 != nil {
-				s.shaperL5.Stop()
-			}
-			if s.muxConn != nil {
-				_ = s.muxConn.Close()
-			}
-			if s.coalesced != nil {
-				_ = s.coalesced.Close()
-			}
-			// Closing the pipes terminates the HTTP bridge io.Copy loops,
-			// which in turn lets the HTTP/2 stream complete cleanly.
-			if s.pipe1W != nil {
-				_ = s.pipe1W.Close()
-			}
-			if s.pipe2W != nil {
-				_ = s.pipe2W.Close()
-			}
-			if s.pipe1R != nil {
-				_ = s.pipe1R.Close()
-			}
-			if s.pipe2R != nil {
-				_ = s.pipe2R.Close()
-			}
+			// Pipes first: a peer that stopped reading leaves writers blocked
+			// in them while holding the coalescer and mux locks.
+			_ = s.pipe1W.Close()
+			_ = s.pipe2W.Close()
+			_ = s.pipe1R.Close()
+			_ = s.pipe2R.Close()
+			s.shaperL5.Stop()
+			_ = s.muxConn.Close()
+			_ = s.coalesced.Close()
 		})
 	}
 
@@ -220,17 +210,6 @@ func main() {
 			return nil, nil, err
 		}
 
-		// Kick out any prior session for this client. The old session's
-		// bridge goroutine will exit once its TUN-read loop notices the
-		// stream is gone (next read or write fails).
-		sessionsMu.Lock()
-		if old := activeSessions[clientPub]; old != nil {
-			logger.Info("kicking previous session for client",
-				"client_pubkey", clientPub,
-			)
-			closeSession(old)
-		}
-
 		// Create two pipes for bidirectional data flow:
 		//   pipe1: HTTP(write) → mux(read)   (client→server data)
 		//   pipe2: mux(write) → HTTP(read)    (server→client data)
@@ -257,8 +236,12 @@ func main() {
 		})
 		muxConn := mux.NewConn(coalesced, false, func(s *mux.Stream) {
 			logger.Debug("tunnel stream opened", "stream_id", s.ID())
-			if err := tunRouter.Bridge(s); err != nil {
-				logger.Debug("bridge ended", "error", err)
+			if err := tunRouter.Bridge(clientPub, s); err != nil {
+				logger.Warn("bridge ended", "client_pubkey", clientPub, "error", err)
+			}
+			// Nobody reads the stream any more: drop it so data cannot pile up.
+			if err := s.Close(); err != nil {
+				logger.Debug("close stream", "error", err)
 			}
 		})
 
@@ -277,13 +260,24 @@ func main() {
 			pipe2R:    pipe2R,
 			pipe2W:    pipe2W,
 		}
+		// Swap under the lock, close outside it: one slow session must never
+		// block authentication of other clients.
+		sessionsMu.Lock()
+		old := activeSessions[clientPub]
 		activeSessions[clientPub] = newSess
 		sessionsMu.Unlock()
+		if old != nil {
+			logger.Info("kicking previous session for client",
+				"client_pubkey", clientPub,
+			)
+			closeSession(old)
+		}
 
 		// When this session's mux dies (client disconnect, kicked, error),
 		// remove it from the active map so the entry doesn't leak.
 		go func() {
 			<-muxConn.Done()
+			closeSession(newSess)
 			sessionsMu.Lock()
 			if activeSessions[clientPub] == newSess {
 				delete(activeSessions, clientPub)
