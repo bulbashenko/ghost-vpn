@@ -80,6 +80,24 @@ func (s *tunnelSession) close() {
 	}
 }
 
+// pinServerAddr replaces the host name in cfg.ServerAddr with its IPv4
+// address, keeping the name for SNI.
+func pinServerAddr(ctx context.Context, cfg *config.ClientConfig) error {
+	host, port, err := net.SplitHostPort(cfg.ServerAddr)
+	if err != nil {
+		return fmt.Errorf("server_addr %q: %w", cfg.ServerAddr, err)
+	}
+	ips, err := net.DefaultResolver.LookupIP(ctx, "ip4", host)
+	if err != nil {
+		return fmt.Errorf("lookup %q: %w", host, err)
+	}
+	if cfg.SNI == "" {
+		cfg.SNI = host
+	}
+	cfg.ServerAddr = net.JoinHostPort(ips[0].String(), port)
+	return nil
+}
+
 func main() {
 	var (
 		configPath  = flag.String("config", "/etc/ghost/client.yaml", "path to YAML config")
@@ -155,7 +173,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
 
 	// TUN device — stays alive across all rotations.
@@ -171,6 +189,30 @@ func main() {
 	defer tunDev.Close()
 	logger.Info("tun device created", "name", tunDev.Name(), "address", cfg.TUN.Address)
 
+	// os.Exit skips defers, so every change to the host is also recorded here.
+	var cleanups []func()
+	fatal := func() {
+		for i := len(cleanups) - 1; i >= 0; i-- {
+			cleanups[i]()
+		}
+		os.Exit(1)
+	}
+
+	// A killed run leaves its rules behind, and they would block the lookup
+	// below. Traffic is unfiltered from here until the kill switch is back.
+	if cfg.TUN.KillSwitch {
+		_ = tun.DisableKillSwitch()
+	}
+
+	// Routes and firewall rules need an address, and name resolution stops
+	// working once they are in place.
+	if cfg.TUN.KillSwitch || cfg.TUN.AutoRoutes {
+		if err := pinServerAddr(ctx, cfg); err != nil {
+			logger.Error("resolve server", "error", err)
+			os.Exit(1)
+		}
+	}
+
 	// Extract the server host (without port) for host routes and kill switch.
 	serverHost, _, err := net.SplitHostPort(cfg.ServerAddr)
 	if err != nil {
@@ -184,6 +226,7 @@ func main() {
 			logger.Warn("dns apply failed", "error", dnsErr)
 		} else {
 			defer restoreDNS()
+			cleanups = append(cleanups, restoreDNS)
 			logger.Info("dns configured", "servers", cfg.TUN.DNS)
 		}
 	}
@@ -193,9 +236,10 @@ func main() {
 	if cfg.TUN.KillSwitch {
 		if ksErr := tun.EnableKillSwitch(tunDev.Name(), serverHost); ksErr != nil {
 			logger.Error("kill switch enable failed", "error", ksErr)
-			os.Exit(1)
+			fatal()
 		}
 		defer func() { _ = tun.DisableKillSwitch() }()
+		cleanups = append(cleanups, func() { _ = tun.DisableKillSwitch() })
 		logger.Info("kill switch enabled", "server_ip", serverHost)
 	}
 
@@ -205,13 +249,14 @@ func main() {
 		tunGW, gwErr := tun.GatewayFromAddress(cfg.TUN.Address)
 		if gwErr != nil {
 			logger.Error("compute tun gateway", "error", gwErr)
-			os.Exit(1)
+			fatal()
 		}
 		if rtErr := tun.SetupRoutes(serverHost, tunGW); rtErr != nil {
 			logger.Error("setup routes failed", "error", rtErr)
-			os.Exit(1)
+			fatal()
 		}
 		defer tun.TeardownRoutes(serverHost)
+		cleanups = append(cleanups, func() { tun.TeardownRoutes(serverHost) })
 		logger.Info("routes configured", "server_ip", serverHost, "tun_gw", tunGW)
 	}
 
@@ -337,7 +382,7 @@ func main() {
 	sess, err := establish(ctx)
 	if err != nil {
 		logger.Error("initial connect failed", "error", err)
-		os.Exit(1)
+		fatal()
 	}
 	activeSession.Store(sess)
 	logger.Info("tunnel active — routing traffic through GHOST",
