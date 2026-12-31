@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"time"
 
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
@@ -35,7 +36,7 @@ func NewServer(cfg *ServerConfig) http.Handler {
 	h2srv := &http2.Server{
 		// Match nginx/cloudflare defaults to avoid HTTP/2 fingerprinting.
 		MaxConcurrentStreams: 128,
-		MaxReadFrameSize:    1 << 14, // 16KB, HTTP/2 default
+		MaxReadFrameSize:     1 << 14, // 16KB, HTTP/2 default
 	}
 
 	handler := cfg.Handler
@@ -183,7 +184,8 @@ func TunnelHandler(onAuth AuthFunc, fallback http.Handler) http.Handler {
 
 		// Bridge: bidirectional copy between HTTP/2 stream and tunnel.
 		if tunnel != nil {
-			bridge(r.Body, w, tunnel)
+			rc := http.NewResponseController(w)
+			bridge(r.Body, w, tunnel, func() { _ = rc.SetWriteDeadline(time.Now()) })
 		}
 	})
 }
@@ -240,9 +242,11 @@ func writeLengthPrefixed(w io.Writer, data []byte) error {
 
 // bridge copies data bidirectionally between the HTTP/2 stream (request body
 // for client→server, response writer for server→client) and the tunnel.
-func bridge(reqBody io.Reader, respWriter io.Writer, tunnel io.ReadWriteCloser) {
-	defer tunnel.Close()
-
+//
+// It returns only after both copy goroutines have ended: using a
+// ResponseWriter after its handler returned panics. abort must unblock a
+// pending write to respWriter.
+func bridge(reqBody io.Reader, respWriter io.Writer, tunnel io.ReadWriteCloser, abort func()) {
 	done := make(chan struct{}, 2)
 
 	// tunnel → client (via HTTP/2 response body)
@@ -271,6 +275,19 @@ func bridge(reqBody io.Reader, respWriter io.Writer, tunnel io.ReadWriteCloser) 
 		_, _ = io.Copy(tunnel, reqBody)
 	}()
 
-	// Wait for either direction to finish.
+	// Wait for either direction to finish, then stop the other one.
 	<-done
+	_ = tunnel.Close()
+	if c, ok := reqBody.(io.Closer); ok {
+		_ = c.Close()
+	}
+	select {
+	case <-done:
+	case <-time.After(bridgeDrain):
+		abort()
+		<-done
+	}
 }
+
+// bridgeDrain is how long the second direction may finish on its own.
+const bridgeDrain = time.Second

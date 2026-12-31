@@ -5,13 +5,14 @@
 // to a local TUN interface.
 //
 // Connection rotation:
-//   The client periodically rebuilds the underlying TCP/TLS connection
-//   (interval ~ ConnLifetimeSec ± 30%) so that the wire pattern matches
-//   real browsers (many short HTTP/2 connections) rather than a single
-//   long-lived flow (the textbook VPN signal exploited by ТСПУ ML
-//   classifiers). Migration is hitless: a new connection is established
-//   and TUN traffic is atomically switched to it before the old one
-//   closes.
+//
+//	The client periodically rebuilds the underlying TCP/TLS connection
+//	(interval ~ ConnLifetimeSec ± 30%) so that the wire pattern matches
+//	real browsers (many short HTTP/2 connections) rather than a single
+//	long-lived flow (the textbook VPN signal exploited by ТСПУ ML
+//	classifiers). Migration is hitless: a new connection is established
+//	and TUN traffic is atomically switched to it before the old one
+//	closes.
 package main
 
 import (
@@ -21,6 +22,7 @@ import (
 	"io"
 	"log/slog"
 	mathrand "math/rand"
+	"net"
 	"os"
 	"os/signal"
 	"sync/atomic"
@@ -52,12 +54,21 @@ type tunnelSession struct {
 	closed    chan struct{}
 }
 
+// closeTimeout bounds how long close waits for the peer to take the last frames.
+const closeTimeout = 2 * time.Second
+
 func (s *tunnelSession) close() {
 	select {
 	case <-s.closed:
 		return
 	default:
 		close(s.closed)
+	}
+	// If the link is dead, a blocked write holds the locks that the steps
+	// below need. Closing the connection releases it.
+	if s.conn != nil {
+		force := time.AfterFunc(closeTimeout, func() { _ = s.conn.Close() })
+		defer force.Stop()
 	}
 	if s.shaperL5 != nil {
 		s.shaperL5.Stop()
@@ -79,11 +90,30 @@ func (s *tunnelSession) close() {
 	}
 }
 
+// pinServerAddr replaces the host name in cfg.ServerAddr with its IPv4
+// address, keeping the name for SNI.
+func pinServerAddr(ctx context.Context, cfg *config.ClientConfig) error {
+	host, port, err := net.SplitHostPort(cfg.ServerAddr)
+	if err != nil {
+		return fmt.Errorf("server_addr %q: %w", cfg.ServerAddr, err)
+	}
+	ips, err := net.DefaultResolver.LookupIP(ctx, "ip4", host)
+	if err != nil {
+		return fmt.Errorf("lookup %q: %w", host, err)
+	}
+	if cfg.SNI == "" {
+		cfg.SNI = host
+	}
+	cfg.ServerAddr = net.JoinHostPort(ips[0].String(), port)
+	return nil
+}
+
 func main() {
 	var (
 		configPath  = flag.String("config", "/etc/ghost/client.yaml", "path to YAML config")
 		showVersion = flag.Bool("version", false, "print version and exit")
 		logLevel    = flag.String("log-level", "info", "log level: debug, info, warn, error")
+		readyFD     = flag.Int("ready-fd", 0, "write a line to this file descriptor once the tunnel is up (used by the NetworkManager plugin)")
 	)
 	flag.Parse()
 
@@ -154,7 +184,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
 
 	// TUN device — stays alive across all rotations.
@@ -170,6 +200,77 @@ func main() {
 	defer tunDev.Close()
 	logger.Info("tun device created", "name", tunDev.Name(), "address", cfg.TUN.Address)
 
+	// os.Exit skips defers, so every change to the host is also recorded here.
+	var cleanups []func()
+	fatal := func() {
+		for i := len(cleanups) - 1; i >= 0; i-- {
+			cleanups[i]()
+		}
+		os.Exit(1)
+	}
+
+	// A killed run leaves its rules behind, and they would block the lookup
+	// below. Traffic is unfiltered from here until the kill switch is back.
+	if cfg.TUN.KillSwitch {
+		_ = tun.DisableKillSwitch()
+	}
+
+	// Routes and firewall rules need an address, and name resolution stops
+	// working once they are in place.
+	if cfg.TUN.KillSwitch || cfg.TUN.AutoRoutes {
+		if err := pinServerAddr(ctx, cfg); err != nil {
+			logger.Error("resolve server", "error", err)
+			os.Exit(1)
+		}
+	}
+
+	// Extract the server host (without port) for host routes and kill switch.
+	serverHost, _, err := net.SplitHostPort(cfg.ServerAddr)
+	if err != nil {
+		serverHost = cfg.ServerAddr
+	}
+
+	// DNS leak prevention: rewrite /etc/resolv.conf if dns servers are configured.
+	if len(cfg.TUN.DNS) > 0 {
+		restoreDNS, dnsErr := tun.ApplyDNS(cfg.TUN.DNS)
+		if dnsErr != nil {
+			logger.Warn("dns apply failed", "error", dnsErr)
+		} else {
+			defer restoreDNS()
+			cleanups = append(cleanups, restoreDNS)
+			logger.Info("dns configured", "servers", cfg.TUN.DNS)
+		}
+	}
+
+	// Kill switch: block all non-VPN traffic via iptables so nothing leaks
+	// if the tunnel drops.
+	if cfg.TUN.KillSwitch {
+		if ksErr := tun.EnableKillSwitch(tunDev.Name(), serverHost); ksErr != nil {
+			logger.Error("kill switch enable failed", "error", ksErr)
+			fatal()
+		}
+		defer func() { _ = tun.DisableKillSwitch() }()
+		cleanups = append(cleanups, func() { _ = tun.DisableKillSwitch() })
+		logger.Info("kill switch enabled", "server_ip", serverHost)
+	}
+
+	// Auto routes: add host route to VPN server via original GW, then set
+	// default route through the TUN interface.
+	if cfg.TUN.AutoRoutes {
+		tunGW, gwErr := tun.GatewayFromAddress(cfg.TUN.Address)
+		if gwErr != nil {
+			logger.Error("compute tun gateway", "error", gwErr)
+			fatal()
+		}
+		if rtErr := tun.SetupRoutes(serverHost, tunGW); rtErr != nil {
+			logger.Error("setup routes failed", "error", rtErr)
+			fatal()
+		}
+		defer tun.TeardownRoutes(serverHost)
+		cleanups = append(cleanups, func() { tun.TeardownRoutes(serverHost) })
+		logger.Info("routes configured", "server_ip", serverHost, "tun_gw", tunGW)
+	}
+
 	// Active session — atomic pointer so the TUN→stream goroutine can
 	// always grab the latest one without locking on the hot path.
 	var activeSession atomic.Pointer[tunnelSession]
@@ -181,8 +282,7 @@ func main() {
 
 		// Two contexts:
 		//   dialCtx — short timeout, cancelled the moment establish()
-		//             returns; used ONLY for the TLS handshake which
-		//             must complete by then.
+		//             returns; bounds the TLS and Noise handshakes.
 		//   reqCtx  — derived from parent, lives as long as the session.
 		//             The HTTP/2 streaming POST that carries the tunnel
 		//             must NOT be tied to dialCtx, otherwise its body
@@ -201,6 +301,10 @@ func main() {
 		if err != nil {
 			return nil, fmt.Errorf("tls dial: %w", err)
 		}
+
+		// The request below runs on the long-lived context, so its handshake
+		// is bounded by closing the connection.
+		stopTimeout := context.AfterFunc(dialCtx, func() { conn.Close() })
 
 		state := conn.ConnectionState()
 		log.Info("tls connected",
@@ -237,6 +341,10 @@ func main() {
 			conn.Close()
 			return nil, fmt.Errorf("noise msg2: %w", err)
 		}
+		if !stopTimeout() {
+			tunnelCnn.Close()
+			return nil, fmt.Errorf("tunnel handshake: %w", dialCtx.Err())
+		}
 		log.Info("noise handshake complete")
 
 		// Wrap the tunnel byte stream in per-frame Noise AEAD. From this
@@ -263,6 +371,18 @@ func main() {
 			return nil, fmt.Errorf("open stream: %w", err)
 		}
 		log.Info("tunnel stream opened", "stream_id", stream.ID())
+
+		// The server routes traffic to the source address of the first packet
+		// it gets on a session. Without this, nothing reaches an idle client
+		// after a rotation.
+		if pkt, err := tun.AnnouncePacket(cfg.TUN.Address); err != nil {
+			log.Debug("announce skipped", "error", err)
+		} else if _, err := stream.Write(pkt); err != nil {
+			coalesced.Close()
+			tunnelCnn.Close()
+			conn.Close()
+			return nil, fmt.Errorf("announce address: %w", err)
+		}
 
 		// L5 shaper: profile-driven cover traffic and asymmetry padding.
 		// Mux already runs its own ping loop for liveness; the shaper's
@@ -292,13 +412,18 @@ func main() {
 	sess, err := establish(ctx)
 	if err != nil {
 		logger.Error("initial connect failed", "error", err)
-		os.Exit(1)
+		fatal()
 	}
 	activeSession.Store(sess)
 	logger.Info("tunnel active — routing traffic through GHOST",
 		"session", sess.id,
 		"rotation_sec", cfg.ConnLifetime(),
 	)
+	if *readyFD > 0 {
+		f := os.NewFile(uintptr(*readyFD), "ready")
+		_, _ = f.WriteString("ready\n")
+		_ = f.Close()
+	}
 
 	// TUN → active stream pipeline. Split into two goroutines with a
 	// bounded packet channel between them so that TUN.Read is never
@@ -376,7 +501,7 @@ func main() {
 	startStreamReader := func(s *tunnelSession) {
 		go func() {
 			defer logger.Debug("stream reader exit", "session", s.id)
-			buf := make([]byte, tunDev.MTU()+100)
+			buf := make([]byte, mux.MaxPayload) // the server's MTU may be larger than ours
 			for {
 				n, rerr := s.stream.Read(buf)
 				if rerr != nil {
@@ -445,6 +570,8 @@ func main() {
 	// loop's own swap doesn't race with this watchdog.
 	go func() {
 		sessionStart := make(map[uint64]time.Time)
+		reconnectBackoff := time.Second
+		const maxReconnectBackoff = 60 * time.Second
 		for {
 			select {
 			case <-ctx.Done():
@@ -468,10 +595,19 @@ func main() {
 				logger.Warn("active session died, reconnecting", "session", cur.id)
 				newSess, err := establish(ctx)
 				if err != nil {
-					logger.Error("reconnect failed", "error", err)
-					time.Sleep(5 * time.Second)
+					logger.Error("reconnect failed", "error", err, "retry_in", reconnectBackoff)
+					select {
+					case <-time.After(reconnectBackoff):
+					case <-ctx.Done():
+						return
+					}
+					reconnectBackoff *= 2
+					if reconnectBackoff > maxReconnectBackoff {
+						reconnectBackoff = maxReconnectBackoff
+					}
 					continue
 				}
+				reconnectBackoff = time.Second // reset on success
 				old := activeSession.Swap(newSess)
 				startStreamReader(newSess)
 				logger.Info("reconnected", "new_session", newSess.id)

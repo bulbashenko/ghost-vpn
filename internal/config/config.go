@@ -2,7 +2,9 @@
 package config
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"os"
 
 	"gopkg.in/yaml.v3"
@@ -20,8 +22,19 @@ type ServerConfig struct {
 	// Server's Noise IK static keypair (base64).
 	PrivateKey string `yaml:"private_key"`
 
-	// Allowed client public keys (base64). Empty = accept any authenticated client.
+	// Allowed client public keys (base64). Empty = refuse to start unless
+	// AllowAll is explicitly set to true.
 	AllowedClients []string `yaml:"allowed_clients"`
+
+	// AllowAll disables the allowed_clients check and lets any client with a
+	// valid Noise IK handshake connect. Dangerous — set only for testing or
+	// when all clients are pre-shared via the Noise static key.
+	AllowAll bool `yaml:"allow_all"`
+
+	// ClientIPs optionally pins a tunnel address to a client public key.
+	// Without an entry, the first address a key uses stays with it until the
+	// server restarts.
+	ClientIPs map[string]string `yaml:"client_ips"`
 
 	// FallbackTarget is the URL to reverse-proxy for unauthenticated requests
 	// (e.g. "https://example.com").
@@ -126,16 +139,13 @@ func (c *ClientConfig) FrontHostOrSNI() string {
 	return addr
 }
 
-// ConnLifetime returns the configured rotation interval, or the default
-// 90s if unset. Returns 0 if rotation is explicitly disabled.
+// defaultConnLifetimeSec applies when the config does not set conn_lifetime_sec.
+const defaultConnLifetimeSec = 90
+
+// ConnLifetime returns the rotation interval in seconds. 0 means that
+// rotation is disabled.
 func (c *ClientConfig) ConnLifetime() int {
-	if c.ConnLifetimeSec < 0 {
-		return 0 // explicit disable
-	}
-	if c.ConnLifetimeSec == 0 {
-		return 90
-	}
-	return c.ConnLifetimeSec
+	return max(c.ConnLifetimeSec, 0)
 }
 
 // TUNConfig configures the tunnel network interface.
@@ -149,8 +159,20 @@ type TUNConfig struct {
 	// MTU of the TUN device (default 1400 to leave room for encapsulation).
 	MTU int `yaml:"mtu"`
 
-	// DNS server addresses (optional).
+	// DNS server addresses. When set, ghost-client rewrites /etc/resolv.conf
+	// to use these servers and restores the original on shutdown, preventing
+	// DNS queries from leaking outside the tunnel.
 	DNS []string `yaml:"dns"`
+
+	// AutoRoutes configures the default route to go through the VPN tunnel
+	// and adds a host route to the VPN server via the original gateway.
+	// Routes are restored on clean shutdown. Default false.
+	AutoRoutes bool `yaml:"auto_routes"`
+
+	// KillSwitch blocks all non-VPN traffic via iptables when enabled.
+	// Prevents traffic leaks if the tunnel drops unexpectedly.
+	// Also blocks IPv6 to prevent IPv6 leak. Default false.
+	KillSwitch bool `yaml:"kill_switch"`
 }
 
 func (t *TUNConfig) applyDefaults() {
@@ -169,7 +191,9 @@ func LoadServer(path string) (*ServerConfig, error) {
 		return nil, fmt.Errorf("config: read %s: %w", path, err)
 	}
 	var cfg ServerConfig
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&cfg); err != nil && err != io.EOF {
 		return nil, fmt.Errorf("config: parse %s: %w", path, err)
 	}
 	cfg.TUN.applyDefaults()
@@ -185,8 +209,10 @@ func LoadClient(path string) (*ClientConfig, error) {
 	if err != nil {
 		return nil, fmt.Errorf("config: read %s: %w", path, err)
 	}
-	var cfg ClientConfig
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
+	cfg := ClientConfig{ConnLifetimeSec: defaultConnLifetimeSec}
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&cfg); err != nil && err != io.EOF {
 		return nil, fmt.Errorf("config: parse %s: %w", path, err)
 	}
 	cfg.TUN.applyDefaults()
@@ -208,6 +234,9 @@ func (c *ServerConfig) validate() error {
 	}
 	if c.TUN.Address == "" {
 		return fmt.Errorf("config: server.tun.address is required")
+	}
+	if len(c.AllowedClients) == 0 && !c.AllowAll {
+		return fmt.Errorf("config: allowed_clients is empty; set allow_all: true to accept any authenticated client (dangerous)")
 	}
 	return nil
 }

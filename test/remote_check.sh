@@ -47,6 +47,11 @@ if [[ ! -f bin/ghost-client ]]; then
 fi
 ok "ghost-client binary exists ($(du -sh bin/ghost-client | cut -f1))"
 
+if [[ ! -f deploy/client-loopback.yaml ]]; then
+    fail "deploy/client-loopback.yaml not found: a client config for the server itself (server_addr 127.0.0.1:443, sni ${SERVER_DOMAIN}, tun name ghost1, address 10.7.0.3/24)"
+    exit 1
+fi
+
 if ! $SSH "true" 2>/dev/null; then
     fail "Cannot SSH to ${SERVER_IP} — check key and connectivity"
     exit 1
@@ -86,7 +91,7 @@ fi
 step "3. Start ghost-client (loopback) on server"
 
 # Kill any previous test client
-$SSH "pkill -f ghost-client-test 2>/dev/null || true"
+$SSH "pkill -f '[g]host-client-test' 2>/dev/null || true"
 sleep 1
 
 $SSH "cd ${REMOTE_DIR} && nohup ./ghost-client-test \
@@ -96,8 +101,8 @@ $SSH "cd ${REMOTE_DIR} && nohup ./ghost-client-test \
 # Wait for TUN to come up
 for i in $(seq 1 10); do
     sleep 1
-    TUN_UP=$($SSH "ip link show ghost1 2>/dev/null | grep -c 'state UP' || echo 0" 2>/dev/null || echo 0)
-    if [[ "$TUN_UP" -ge 1 ]]; then
+    TUN_UP=$($SSH "ip link show ghost1 2>/dev/null | grep -c '[<,]UP[,>]' || true" 2>/dev/null || echo 0)
+    if [[ "${TUN_UP:-0}" -ge 1 ]]; then
         ok "ghost1 TUN interface is UP (after ${i}s)"
         break
     fi
@@ -106,7 +111,7 @@ for i in $(seq 1 10); do
         info "Client log:"
         $SSH "cat /tmp/ghost-client-test.log" 2>/dev/null | sed 's/^/    /'
         # Cleanup and exit
-        $SSH "pkill -f ghost-client-test 2>/dev/null || true"
+        $SSH "pkill -f '[g]host-client-test' 2>/dev/null || true"
         exit 1
     fi
 done
@@ -184,7 +189,7 @@ step "8. Active probing resistance"
 
 # These tests run from the server itself (loopback) to avoid tunnel routing
 PROBE1=$($SSH "curl --max-time 8 -sk -o /dev/null -w '%{http_code}|%{size_download}' \
-    https://127.0.0.1/ -H 'Host: ${SERVER_DOMAIN}' 2>/dev/null || echo '000|0'" 2>/dev/null || echo "000|0")
+    https://127.0.0.1/ -H 'Host: ${SERVER_DOMAIN}' 2>/dev/null || true" 2>/dev/null || echo "000|0")
 CODE1=$(echo $PROBE1 | cut -d'|' -f1)
 SIZE1=$(echo $PROBE1 | cut -d'|' -f2)
 if [[ "$CODE1" == "200" ]] && [[ "${SIZE1:-0}" -gt 100 ]]; then
@@ -194,7 +199,7 @@ else
 fi
 
 PROBE2=$($SSH "curl --max-time 8 -sk -o /dev/null -w '%{http_code}' \
-    https://127.0.0.1/some-random-path-probe -H 'Host: ${SERVER_DOMAIN}' 2>/dev/null || echo '000'" 2>/dev/null || echo "000")
+    https://127.0.0.1/some-random-path-probe -H 'Host: ${SERVER_DOMAIN}' 2>/dev/null || true" 2>/dev/null || echo "000")
 if [[ "$PROBE2" =~ ^(200|301|302|404)$ ]]; then
     ok "GET /random-path → HTTP ${PROBE2} (fallback responding)"
 else
@@ -205,7 +210,7 @@ PROBE3=$($SSH "curl --max-time 8 -sk -o /dev/null -w '%{http_code}' \
     -X POST https://127.0.0.1/api/v1/stream \
     -H 'Host: ${SERVER_DOMAIN}' \
     -H 'Content-Type: application/octet-stream' \
-    -d 'garbage_probe_data_not_noise' 2>/dev/null || echo '000'" 2>/dev/null || echo "000")
+    -d 'garbage_probe_data_not_noise' 2>/dev/null || true" 2>/dev/null || echo "000")
 if [[ "$PROBE3" == "200" ]]; then
     ok "POST /api/v1/stream with garbage → HTTP 200 (fallback, not VPN error)"
 else
@@ -242,7 +247,7 @@ fi
 # ── 10. JA3 fingerprint ───────────────────────────────────────────────────────
 step "10. TLS JA3 fingerprint"
 
-HAS_TSHARK=$($SSH "command -v tshark 2>/dev/null && echo yes || echo no" 2>/dev/null || echo "no")
+HAS_TSHARK=$($SSH "command -v tshark >/dev/null 2>&1 && echo yes || echo no" 2>/dev/null || echo "no")
 if [[ "$HAS_TSHARK" == "yes" ]]; then
     PCAP="/tmp/ghost_ja3_test_$$.pcap"
     # Capture TLS handshake triggered by a new curl from the server
@@ -272,7 +277,7 @@ fi
 # ── 11. Traffic analysis ──────────────────────────────────────────────────────
 step "11. Traffic is TLS-only (no plain-text VPN)"
 
-HAS_TCPDUMP=$($SSH "command -v tcpdump 2>/dev/null && echo yes || echo no" 2>/dev/null || echo "no")
+HAS_TCPDUMP=$($SSH "command -v tcpdump >/dev/null 2>&1 && echo yes || echo no" 2>/dev/null || echo "no")
 if [[ "$HAS_TCPDUMP" == "yes" ]]; then
     PCAP2="/tmp/ghost_traffic_$$.pcap"
     $SSH "timeout 8 tcpdump -i any -w ${PCAP2} \
@@ -316,7 +321,7 @@ fi
 # ── 13. Tunnel throughput ─────────────────────────────────────────────────────
 step "13. Tunnel throughput (loopback)"
 
-HAS_IPERF=$($SSH "command -v iperf3 2>/dev/null && echo yes || echo no" 2>/dev/null || echo "no")
+HAS_IPERF=$($SSH "command -v iperf3 >/dev/null 2>&1 && echo yes || echo no" 2>/dev/null || echo "no")
 if [[ "$HAS_IPERF" == "yes" ]]; then
     # Start iperf3 server binding to tunnel address
     $SSH "pkill iperf3 2>/dev/null; iperf3 -s -B 10.7.0.1 -D -1 --logfile /tmp/iperf3.log" 2>/dev/null || true
@@ -354,7 +359,7 @@ fi
 step "Cleanup"
 
 $SSH "ip route del default dev ghost1 2>/dev/null || true" 2>/dev/null || true
-$SSH "pkill -f ghost-client-test 2>/dev/null || true" 2>/dev/null || true
+$SSH "pkill -f '[g]host-client-test' 2>/dev/null || true" 2>/dev/null || true
 ok "Test client stopped, routes restored"
 
 # Print client log tail for reference

@@ -29,15 +29,11 @@ If anything other than a valid Ghost client connects — a scanner, a probe, a b
 ## Build
 
 ```bash
-make build          # local OS
+make build          # on Linux
 make build-linux    # Linux amd64, output to ./bin/
 ```
 
-Or directly:
-
-```bash
-go build ./...
-```
+Only `ghost-tools` builds natively on macOS; the client and server need Linux.
 
 ## Quick start
 
@@ -47,7 +43,8 @@ On each machine (server and client):
 
 ```bash
 ghost-tools keygen
-# prints: private_key: <base64>  public_key: <base64>
+# prints: private: <base64>
+#         public:  <base64>
 ```
 
 Or via make after building:
@@ -80,6 +77,19 @@ tun:
   address: "10.7.0.1/24"
   mtu:     1400
 ```
+
+Unknown keys in either config file stop the program at startup.
+
+A client key keeps the first tunnel address it uses until the server restarts,
+and another key cannot take it. To reserve addresses in advance (recommended),
+list them by public key:
+
+```yaml
+client_ips:
+  "CLIENT_PUBLIC_KEY": "10.7.0.2"
+```
+
+Give every client its own key and address.
 
 ### 3. Client config
 
@@ -154,9 +164,10 @@ See [`examples/ghost.nmconnection`](examples/ghost.nmconnection) for a connectio
 cd test/detection
 pip install -r requirements.txt
 
-python features/extract.py --pcap capture.pcap --out features.csv
+# training needs both classes: ordinary HTTPS captures and tunnel captures
+python features/extract.py --real-dir captures/real --ghost-dir captures/ghost --output features.csv
 python classifier/train_xgboost.py --features features.csv
-python classifier/evaluate.py
+python classifier/evaluate.py --model model_xgboost.joblib --features features.csv
 ```
 
 ## Testing

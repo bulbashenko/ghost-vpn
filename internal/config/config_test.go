@@ -14,6 +14,7 @@ listen: ":443"
 cert_file: /etc/ghost/cert.pem
 key_file: /etc/ghost/key.pem
 private_key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+allow_all: true
 fallback_target: https://example.com
 tun:
   address: "10.7.0.1/24"
@@ -44,17 +45,25 @@ func TestLoadServer_MissingFields(t *testing.T) {
 		name, yaml string
 	}{
 		{"no listen", `private_key: x
+allow_all: true
 fallback_target: https://example.com
 tun: {address: "10.7.0.1/24"}`},
 		{"no private_key", `listen: ":443"
+allow_all: true
 fallback_target: https://example.com
 tun: {address: "10.7.0.1/24"}`},
 		{"no fallback", `listen: ":443"
 private_key: x
+allow_all: true
 tun: {address: "10.7.0.1/24"}`},
 		{"no tun addr", `listen: ":443"
 private_key: x
+allow_all: true
 fallback_target: https://example.com`},
+		{"no allowed_clients and no allow_all", `listen: ":443"
+private_key: x
+fallback_target: https://example.com
+tun: {address: "10.7.0.1/24"}`},
 	}
 
 	for _, tt := range tests {
@@ -155,5 +164,30 @@ func TestTUNConfig_Defaults(t *testing.T) {
 	}
 	if tc.MTU != 1400 {
 		t.Errorf("mtu=%d", tc.MTU)
+	}
+}
+
+func TestLoadClient_ConnLifetime(t *testing.T) {
+	base := `
+server_addr: "example.com:443"
+private_key: x
+server_public_key: y
+tun: {address: "10.7.0.2/24"}
+`
+	for line, want := range map[string]int{
+		"":                       90,
+		"conn_lifetime_sec: 0":   0,
+		"conn_lifetime_sec: -1":  0,
+		"conn_lifetime_sec: 300": 300,
+	} {
+		path := filepath.Join(t.TempDir(), "client.yaml")
+		os.WriteFile(path, []byte(base+line), 0644)
+		cfg, err := LoadClient(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := cfg.ConnLifetime(); got != want {
+			t.Errorf("%q: lifetime %d, want %d", line, got, want)
+		}
 	}
 }
