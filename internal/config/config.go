@@ -2,7 +2,9 @@
 package config
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"os"
 
 	"gopkg.in/yaml.v3"
@@ -28,6 +30,11 @@ type ServerConfig struct {
 	// valid Noise IK handshake connect. Dangerous — set only for testing or
 	// when all clients are pre-shared via the Noise static key.
 	AllowAll bool `yaml:"allow_all"`
+
+	// ClientIPs optionally pins a tunnel address to a client public key.
+	// Without an entry, the first address a key uses stays with it until the
+	// server restarts.
+	ClientIPs map[string]string `yaml:"client_ips"`
 
 	// FallbackTarget is the URL to reverse-proxy for unauthenticated requests
 	// (e.g. "https://example.com").
@@ -132,16 +139,13 @@ func (c *ClientConfig) FrontHostOrSNI() string {
 	return addr
 }
 
-// ConnLifetime returns the configured rotation interval, or the default
-// 90s if unset. Returns 0 if rotation is explicitly disabled.
+// defaultConnLifetimeSec applies when the config does not set conn_lifetime_sec.
+const defaultConnLifetimeSec = 90
+
+// ConnLifetime returns the rotation interval in seconds. 0 means that
+// rotation is disabled.
 func (c *ClientConfig) ConnLifetime() int {
-	if c.ConnLifetimeSec < 0 {
-		return 0 // explicit disable
-	}
-	if c.ConnLifetimeSec == 0 {
-		return 90
-	}
-	return c.ConnLifetimeSec
+	return max(c.ConnLifetimeSec, 0)
 }
 
 // TUNConfig configures the tunnel network interface.
@@ -187,7 +191,9 @@ func LoadServer(path string) (*ServerConfig, error) {
 		return nil, fmt.Errorf("config: read %s: %w", path, err)
 	}
 	var cfg ServerConfig
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&cfg); err != nil && err != io.EOF {
 		return nil, fmt.Errorf("config: parse %s: %w", path, err)
 	}
 	cfg.TUN.applyDefaults()
@@ -203,8 +209,10 @@ func LoadClient(path string) (*ClientConfig, error) {
 	if err != nil {
 		return nil, fmt.Errorf("config: read %s: %w", path, err)
 	}
-	var cfg ClientConfig
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
+	cfg := ClientConfig{ConnLifetimeSec: defaultConnLifetimeSec}
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&cfg); err != nil && err != io.EOF {
 		return nil, fmt.Errorf("config: parse %s: %w", path, err)
 	}
 	cfg.TUN.applyDefaults()
