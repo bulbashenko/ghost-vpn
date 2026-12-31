@@ -46,13 +46,13 @@ section "1. TUNNEL STATUS"
 
 TUN_UP=false
 if ip link show ghost0 &>/dev/null 2>&1; then
-    TUN_STATE=$(ip link show ghost0 | grep -o 'state [A-Z]*' | awk '{print $2}')
     TUN_ADDR=$(ip addr show ghost0 2>/dev/null | grep 'inet ' | awk '{print $2}')
-    if [[ "$TUN_STATE" == "UP" ]]; then
+    # A TUN device reports "state UNKNOWN" while it works; the flag tells.
+    if ip link show ghost0 | grep -q '[<,]UP[,>]'; then
         pass "TUN interface ghost0 is UP (addr: ${TUN_ADDR})"
         TUN_UP=true
     else
-        fail "TUN interface ghost0 exists but state=${TUN_STATE}"
+        fail "TUN interface ghost0 exists but is down"
     fi
 else
     fail "TUN interface ghost0 not found — is the client running?"
@@ -84,7 +84,7 @@ fi
 section "3. IPv6 LEAK"
 ################################################################################
 
-IPV6_ADDR=$(ip -6 addr show scope global 2>/dev/null | grep 'inet6' | awk '{print $2}' | head -1)
+IPV6_ADDR=$(ip -6 addr show scope global 2>/dev/null | grep 'inet6' | awk '{print $2}' | head -1 || true)
 if [[ -z "$IPV6_ADDR" ]]; then
     pass "No global IPv6 address on this machine — no IPv6 leak possible"
 else
@@ -105,7 +105,7 @@ fi
 section "4. DNS LEAK"
 ################################################################################
 
-DNS_SERVERS=$(grep '^nameserver' /etc/resolv.conf 2>/dev/null | awk '{print $2}')
+DNS_SERVERS=$(grep '^nameserver' /etc/resolv.conf 2>/dev/null | awk '{print $2}' || true)
 info "Configured DNS servers: $(echo $DNS_SERVERS | tr '\n' ' ')"
 
 # Check if any DNS server is in RFC1918 / ISP space (outside tunnel)
@@ -155,7 +155,7 @@ section "5. ACTIVE PROBING RESISTANCE"
 if need curl "apt install curl"; then
     # Test 1: GET / should return fallback (nginx.org) content
     PROBE1=$(curl --max-time $TIMEOUT -sk -o /dev/null -w "%{http_code}|%{size_download}" \
-        "https://${SERVER_DOMAIN}/" 2>/dev/null || echo "000|0")
+        "https://${SERVER_DOMAIN}/" 2>/dev/null || true)
     CODE1=$(echo $PROBE1 | cut -d'|' -f1)
     SIZE1=$(echo $PROBE1 | cut -d'|' -f2)
     if [[ "$CODE1" == "200" ]] && [[ "$SIZE1" -gt 100 ]]; then
@@ -167,7 +167,7 @@ if need curl "apt install curl"; then
     # Test 2: Random path should also return fallback
     PROBE2=$(curl --max-time $TIMEOUT -sk -o /dev/null -w "%{http_code}" \
         "https://${SERVER_DOMAIN}/$(cat /proc/sys/kernel/random/uuid 2>/dev/null || echo 'random-path')" \
-        2>/dev/null || echo "000")
+        2>/dev/null || true)
     if [[ "$PROBE2" == "200" ]] || [[ "$PROBE2" == "404" ]] || [[ "$PROBE2" == "301" ]] || [[ "$PROBE2" == "302" ]]; then
         pass "GET /random-path → HTTP ${PROBE2} (fallback proxy responding)"
     else
@@ -184,7 +184,7 @@ if need curl "apt install curl"; then
         -X POST "https://${SERVER_DOMAIN}/api/v1/stream" \
         -H "Content-Type: application/octet-stream" \
         -d "garbage_data_probe_test" \
-        2>/dev/null || echo "000")
+        2>/dev/null || true)
     if [[ "$PROBE3_CODE" == "200" ]]; then
         pass "POST /api/v1/stream with garbage → HTTP 200 (fallback, not VPN error)"
     elif [[ "$PROBE3_CODE" == "000" ]]; then
@@ -199,7 +199,7 @@ if need curl "apt install curl"; then
         fail "Response headers reveal server identity: $(echo "$HEADERS" | grep -i 'server:\|x-powered-by:')"
     else
         pass "Response headers don't reveal Ghost/Go identity"
-        SERVER_HDR=$(echo "$HEADERS" | grep -i '^server:' | head -1 | tr -d '\r')
+        SERVER_HDR=$(echo "$HEADERS" | grep -i '^server:' | head -1 | tr -d '\r' || true)
         if [[ -n "$SERVER_HDR" ]]; then
             info "Server header: ${SERVER_HDR}"
         fi
@@ -213,7 +213,7 @@ if need curl "apt install curl"; then
     elif echo "$CERT_CHECK" | grep -q "Let.s Encrypt\|ISRG\|ZeroSSL\|DigiCert"; then
         pass "TLS certificate issued by known CA"
     else
-        CERT_SUBJECT=$(echo "$CERT_CHECK" | grep 'subject:' | head -1)
+        CERT_SUBJECT=$(echo "$CERT_CHECK" | grep 'subject:' | head -1 || true)
         warn "Could not confirm CA-signed cert: ${CERT_SUBJECT}"
     fi
 fi
@@ -225,7 +225,7 @@ section "6. TLS / JA3 FINGERPRINT"
 if need tshark "apt install tshark"; then
     info "Capturing TLS ClientHello from ghost-client..."
     PCAP_FILE="/tmp/ghost_ja3_$$.pcap"
-    IFACE=$(ip route | grep default | head -1 | awk '{print $5}')
+    IFACE=$(ip route get "$SERVER_IP" | grep -oP 'dev \K\S+')
 
     # Capture in background while making a fresh connection
     sudo tshark -i "$IFACE" -a duration:5 -w "$PCAP_FILE" \
@@ -265,7 +265,7 @@ section "7. TRAFFIC LOOKS LIKE HTTPS (not VPN)"
 ################################################################################
 
 if need tshark "apt install tshark"; then
-    IFACE=$(ip route | grep default | head -1 | awk '{print $5}')
+    IFACE=$(ip route get "$SERVER_IP" | grep -oP 'dev \K\S+')
     PCAP2="/tmp/ghost_traffic_$$.pcap"
     info "Capturing 5s of traffic to ${SERVER_IP}:443..."
 
@@ -373,7 +373,7 @@ if need ssh "apt install openssh-client"; then
             "tail -5 /tmp/ghost-server.log 2>/dev/null || echo 'no log'" 2>/dev/null || echo "?")
         info "Last 5 server log lines:"
         echo "$LAST_LOG" | while IFS= read -r line; do
-            echo "    ${CYAN}${line}${RESET}"
+            echo -e "    ${CYAN}${line}${RESET}"
         done
     else
         warn "Cannot SSH to ${SERVER_IP} — skipping server-side checks"
