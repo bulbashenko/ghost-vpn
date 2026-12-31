@@ -33,24 +33,30 @@ type ServerConfig struct {
 // In tests, set AllowH2C=true to use HTTP/2 over cleartext (h2c), which
 // avoids the need for TLS certificates.
 func NewServer(cfg *ServerConfig) http.Handler {
-	h2srv := &http2.Server{
+	if cfg.AllowH2C {
+		// h2c wraps the handler to support HTTP/2 without TLS (for tests).
+		return h2c.NewHandler(cfg.Handler, newHTTP2Server())
+	}
+	return cfg.Handler
+}
+
+func newHTTP2Server() *http2.Server {
+	return &http2.Server{
 		// Match nginx/cloudflare defaults to avoid HTTP/2 fingerprinting.
 		MaxConcurrentStreams: 128,
 		MaxReadFrameSize:     1 << 14, // 16KB, HTTP/2 default
+		IdleTimeout:          idleTimeout,
 	}
+}
 
-	handler := cfg.Handler
+const idleTimeout = 2 * time.Minute
 
-	if cfg.AllowH2C {
-		// h2c wraps the handler to support HTTP/2 without TLS (for tests).
-		handler = h2c.NewHandler(handler, h2srv)
-	} else {
-		// For TLS mode, configure the handler to support HTTP/2.
-		// The actual TLS listener is managed by internal/transport.
-		_ = http2.ConfigureServer(&http.Server{Handler: handler}, h2srv)
-	}
-
-	return handler
+// Configure sets the timeouts and HTTP/2 settings of the public server. There
+// is no read or write timeout: the tunnel is one long request.
+func Configure(srv *http.Server) error {
+	srv.ReadHeaderTimeout = 10 * time.Second
+	srv.IdleTimeout = idleTimeout
+	return http2.ConfigureServer(srv, newHTTP2Server())
 }
 
 // Serve starts serving HTTP/2 on the given listener. This is a convenience
@@ -79,6 +85,52 @@ func Serve(ln net.Listener, handler http.Handler) error {
 //   - err: non-nil on auth failure
 type AuthFunc func(msg1 []byte) (resp []byte, conn io.ReadWriteCloser, err error)
 
+// handshakeWait is how long a POST may take to deliver msg1 before it is
+// treated like any other request.
+const handshakeWait = 3 * time.Second
+
+// maxHandshake is well above a Noise IK msg1 and small enough to buffer.
+const maxHandshake = 4096
+
+type handshakePeek struct {
+	consumed []byte // everything read from the body
+	msg1     []byte // nil if the body does not start with a handshake
+}
+
+func peekHandshake(body io.Reader) (p handshakePeek) {
+	var prefix [2]byte
+	n, err := io.ReadFull(body, prefix[:])
+	p.consumed = append(p.consumed, prefix[:n]...)
+	if err != nil {
+		return p
+	}
+	size := int(binary.BigEndian.Uint16(prefix[:]))
+	if size == 0 || size > maxHandshake {
+		return p
+	}
+	msg := make([]byte, size)
+	n, err = io.ReadFull(body, msg)
+	p.consumed = append(p.consumed, msg[:n]...)
+	if err == nil {
+		p.msg1 = msg
+	}
+	return p
+}
+
+// pendingBody is a request body whose first bytes are still being peeked.
+type pendingBody struct {
+	peeked <-chan handshakePeek
+	body   io.Reader
+	all    io.Reader
+}
+
+func (b *pendingBody) Read(p []byte) (int, error) {
+	if b.all == nil {
+		b.all = io.MultiReader(bytes.NewReader((<-b.peeked).consumed), b.body)
+	}
+	return b.all.Read(p)
+}
+
 // TunnelHandler returns an http.Handler that performs the Noise IK handshake
 // and, on success, bridges the HTTP/2 stream to the tunnel. On auth failure,
 // the request is forwarded to the fallback handler (constant-time: same code
@@ -93,70 +145,36 @@ type AuthFunc func(msg1 []byte) (resp []byte, conn io.ReadWriteCloser, err error
 // fallback handler is invoked instead — the active prober sees the same
 // response it would get for any random POST to the fallback site.
 func TunnelHandler(onAuth AuthFunc, fallback http.Handler) http.Handler {
-	// Maximum bytes we read up-front while trying to parse a Noise msg1.
-	// Big enough for any legitimate handshake (Noise IK msg1 is ~96 bytes
-	// + 2 length prefix), small enough to not buffer arbitrary garbage.
-	const maxHandshakeBuffer = 4096
-
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Peek the length prefix (2 bytes) WITHOUT blocking on more data.
-		// Old code did io.ReadFull on a 4KB buffer, which deadlocked when
-		// the client sent only msg1 (~98 bytes) and held the body open
-		// for streaming tunnel data. We read exactly what the prefix
-		// announces — no more, no less.
-		var lenBuf [2]byte
-		nLen, lenErr := io.ReadFull(r.Body, lenBuf[:])
-		if lenErr != nil || nLen < 2 {
-			// Not enough bytes for a length prefix — definitely not a
-			// tunnel handshake. Hand the (possibly partial) body back.
-			r.Body = io.NopCloser(io.MultiReader(
-				bytes.NewReader(lenBuf[:nLen]),
-				r.Body,
-			))
+		body := r.Body
+		peeked := make(chan handshakePeek, 1)
+		go func() { peeked <- peekHandshake(body) }()
+
+		var p handshakePeek
+		select {
+		case p = <-peeked:
+		case <-time.After(handshakeWait):
+			// A real site does not wait for this long: hand the request over.
+			r.Body = io.NopCloser(&pendingBody{peeked: peeked, body: body})
+			fallback.ServeHTTP(w, r)
+			return
+		}
+		// restore gives the fallback the request as it arrived.
+		restore := func() { r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(p.consumed), body)) }
+		if p.msg1 == nil {
+			restore()
 			fallback.ServeHTTP(w, r)
 			return
 		}
 
-		declared := binary.BigEndian.Uint16(lenBuf[:])
-		// Sanity-check the declared length against a Noise IK msg1 envelope.
-		// Real msg1 is well under 1KB; reject obvious garbage to avoid
-		// allocating arbitrary memory for fallback junk traffic.
-		if declared == 0 || int(declared) > maxHandshakeBuffer {
-			r.Body = io.NopCloser(io.MultiReader(
-				bytes.NewReader(lenBuf[:]),
-				r.Body,
-			))
-			fallback.ServeHTTP(w, r)
-			return
-		}
-
-		msg1 := make([]byte, declared)
-		nMsg, msgErr := io.ReadFull(r.Body, msg1)
-		if msgErr != nil || nMsg < int(declared) {
-			// Body shorter than declared — can't be a real handshake.
-			// Restore everything we consumed for the fallback.
-			r.Body = io.NopCloser(io.MultiReader(
-				bytes.NewReader(lenBuf[:]),
-				bytes.NewReader(msg1[:nMsg]),
-				r.Body,
-			))
-			fallback.ServeHTTP(w, r)
-			return
-		}
-		_ = parseLengthPrefixed // (kept for tests/external callers)
-
-		resp, tunnel, authErr := onAuth(msg1)
+		resp, tunnel, authErr := onAuth(p.msg1)
 		if authErr != nil {
 			// Auth failed — restore the bytes we consumed (length prefix
 			// + msg1) and fall through to fallback. The prober receives
 			// the same response a random POST would get from the real
 			// website, so this branch is indistinguishable from "GHOST
 			// server is just a reverse proxy".
-			r.Body = io.NopCloser(io.MultiReader(
-				bytes.NewReader(lenBuf[:]),
-				bytes.NewReader(msg1),
-				r.Body,
-			))
+			restore()
 			fallback.ServeHTTP(w, r)
 			return
 		}
