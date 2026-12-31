@@ -123,7 +123,11 @@ func Handshake(ctx context.Context, conn net.Conn, cfg *ClientConfig, msg1 []byt
 	req.Header.Set("Referer", "https://"+cfg.Host+"/")
 
 	// Send request and read response.
-	client := &http.Client{Transport: h2transport}
+	client := &http.Client{
+		Transport: h2transport,
+		// The server is not authenticated yet: follow it nowhere.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		pw.Close()

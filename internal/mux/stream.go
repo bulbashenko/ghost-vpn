@@ -26,6 +26,7 @@ type Stream struct {
 	readMu   sync.Mutex
 	readMsgs [][]byte // queue of complete messages (one per DATA frame)
 	readOff  int      // offset into readMsgs[0] for partial reads
+	queued   int      // bytes held in readMsgs
 	readCond *sync.Cond
 	readErr  error // permanent error (EOF or reset)
 
@@ -33,6 +34,12 @@ type Stream struct {
 	closed   bool
 	closedMu sync.Mutex
 }
+
+// Limits of one stream's unread data.
+const (
+	maxQueuedBytes = 4 << 20
+	maxQueuedMsgs  = 4096
+)
 
 func newStream(id uint32, c *Conn) *Stream {
 	s := &Stream{
@@ -64,6 +71,7 @@ func (s *Stream) Read(p []byte) (int, error) {
 		s.readOff += n
 		if s.readOff >= len(msg) {
 			// Consumed entire message — advance to next.
+			s.queued -= len(msg)
 			s.readMsgs = s.readMsgs[1:]
 			s.readOff = 0
 		}
@@ -134,6 +142,12 @@ func (s *Stream) deliverData(data []byte) {
 		return // stream already closed
 	}
 	// Copy to decouple from decoder buffer lifetime.
+	// A reader that falls this far behind loses whole messages. The tunnel
+	// carries IP packets, which may be lost; blocking here would stall pings.
+	if s.queued+len(data) > maxQueuedBytes || len(s.readMsgs) >= maxQueuedMsgs {
+		return
+	}
+	s.queued += len(data)
 	msg := make([]byte, len(data))
 	copy(msg, data)
 	s.readMsgs = append(s.readMsgs, msg)

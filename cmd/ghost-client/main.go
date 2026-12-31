@@ -234,6 +234,10 @@ func main() {
 	if len(cfg.TUN.DNS) > 0 {
 		restoreDNS, dnsErr := tun.ApplyDNS(cfg.TUN.DNS)
 		if dnsErr != nil {
+			if cfg.TUN.KillSwitch {
+				logger.Error("dns apply failed", "error", dnsErr)
+				fatal()
+			}
 			logger.Warn("dns apply failed", "error", dnsErr)
 		} else {
 			defer restoreDNS()
@@ -318,7 +322,7 @@ func main() {
 			conn.Close()
 			return nil, fmt.Errorf("noise initiator: %w", err)
 		}
-		msg1, err := initiator.WriteMessage(nil)
+		msg1, err := initiator.WriteMessage(auth.NewTimestamp())
 		if err != nil {
 			conn.Close()
 			return nil, fmt.Errorf("noise msg1: %w", err)
@@ -384,12 +388,8 @@ func main() {
 			return nil, fmt.Errorf("announce address: %w", err)
 		}
 
-		// L5 shaper: profile-driven cover traffic and asymmetry padding.
-		// Mux already runs its own ping loop for liveness; the shaper's
-		// keepalive is redundant but harmless and runs at the same 30s
-		// cadence. The valuable bit is paddingLoop() which keeps the
-		// download:upload byte ratio close to the profile's target
-		// (5:1 for generic HTTPS).
+		// L5 shaper: keepalive pings. Asymmetry padding is not wired up (no
+		// byte counts are recorded), so it does not hide the traffic ratio.
 		sh := shaper.New(muxConn, &shaper.Config{
 			Profile: prof,
 			Enabled: true,
@@ -498,6 +498,12 @@ func main() {
 	// Per-session: stream → TUN goroutine. Spawned for each new session;
 	// dies when the session closes. We can't share a single goroutine
 	// because each session's stream is a distinct mux.Stream object.
+	tunIP, _, err := net.ParseCIDR(cfg.TUN.Address)
+	if err != nil {
+		logger.Error("tun address", "error", err)
+		fatal()
+	}
+
 	startStreamReader := func(s *tunnelSession) {
 		go func() {
 			defer logger.Debug("stream reader exit", "session", s.id)
@@ -508,6 +514,10 @@ func main() {
 					return
 				}
 				if n == 0 {
+					continue
+				}
+				// The server has no business reaching other local addresses.
+				if !tun.DestinedFor(buf[:n], tunIP) {
 					continue
 				}
 				if _, werr := tunDev.Write(buf[:n]); werr != nil {

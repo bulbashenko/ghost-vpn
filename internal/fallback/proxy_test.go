@@ -64,30 +64,26 @@ func TestProxy_ForwardsAllPaths(t *testing.T) {
 	}
 }
 
-func TestProxy_StripsProxyHeaders(t *testing.T) {
+func TestProxy_PassesResponseThroughAndHidesVisitor(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Upstream adds proxy-revealing headers.
-		w.Header().Set("Via", "1.1 ghost-server")
-		w.Header().Set("X-Forwarded-For", "1.2.3.4")
-		w.WriteHeader(http.StatusOK)
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			t.Errorf("visitor address sent upstream: %q", xff)
+		}
+		if enc := r.Header.Get("Accept-Encoding"); enc != "" {
+			t.Errorf("proxy asked for %q itself", enc)
+		}
+		w.Header().Set("Via", "1.1 cdn")
+		w.Header().Set("Location", "/ghost-stories")
 	}))
 	defer upstream.Close()
-
 	proxy, err := New(upstream.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	req := httptest.NewRequest("GET", "/", nil)
 	rec := httptest.NewRecorder()
-	proxy.ServeHTTP(rec, req)
-
-	resp := rec.Result()
-	if resp.Header.Get("Via") != "" {
-		t.Error("Via header leaked")
-	}
-	if resp.Header.Get("X-Forwarded-For") != "" {
-		t.Error("X-Forwarded-For header leaked")
+	proxy.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Header().Get("Via") != "1.1 cdn" || rec.Header().Get("Location") != "/ghost-stories" {
+		t.Fatalf("headers changed: %v", rec.Header())
 	}
 }
 

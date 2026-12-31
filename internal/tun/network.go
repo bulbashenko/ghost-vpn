@@ -106,6 +106,11 @@ func AnnouncePacket(addr string) ([]byte, error) {
 	return pkt, nil
 }
 
+// DestinedFor reports whether pkt is an IPv4 packet addressed to ip.
+func DestinedFor(pkt []byte, ip net.IP) bool {
+	return len(pkt) >= 20 && pkt[0]>>4 == 4 && ip.To4() != nil && net.IP(pkt[16:20]).Equal(ip)
+}
+
 // SetupRoutes configures the routing table for a VPN client:
 //  1. Saves the current default gateway.
 //  2. Adds a host route for serverIP via the original gateway (so the VPN
@@ -177,9 +182,12 @@ func EnableKillSwitch(tunIface, serverIP string) error {
 	}
 
 	// Also block IPv6 to prevent IPv6 leak.
-	if err := enableIPv6Block(tunIface); err != nil {
-		// Non-fatal: ip6tables may not be available.
-		_ = err
+	// Without IPv6 in the kernel there is nothing to block.
+	if addrs, _ := os.ReadFile("/proc/net/if_inet6"); len(addrs) > 0 {
+		if err := enableIPv6Block(tunIface); err != nil {
+			_ = DisableKillSwitch()
+			return err
+		}
 	}
 
 	return nil

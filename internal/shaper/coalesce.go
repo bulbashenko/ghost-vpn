@@ -77,6 +77,7 @@ type CoalescingConn struct {
 	buf       []byte
 	timer     *time.Timer
 	closed    bool
+	failed    error // first write error; nothing is sent after it
 	closeChan chan struct{}
 
 	// stats for diagnostics / tests
@@ -120,11 +121,15 @@ func (c *CoalescingConn) Write(p []byte) (int, error) {
 		return 0, io.ErrClosedPipe
 	}
 
+	if c.failed != nil {
+		return 0, c.failed
+	}
 	c.buf = append(c.buf, p...)
 
 	// Force flush if buffer is full enough.
 	if len(c.buf) >= c.cfg.FlushBytes {
 		if err := c.flushLocked(false); err != nil {
+			c.failed = err
 			return 0, err
 		}
 		return len(p), nil
@@ -142,10 +147,10 @@ func (c *CoalescingConn) timerFlush() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.timer = nil
-	if c.closed {
+	if c.closed || c.failed != nil {
 		return
 	}
-	_ = c.flushLocked(false)
+	c.failed = c.flushLocked(false)
 }
 
 // flushLocked writes the current buffer to the inner conn, padding to a
@@ -228,13 +233,13 @@ func (c *CoalescingConn) coverLoop() {
 			return
 		case <-t.C:
 			c.mu.Lock()
-			if c.closed {
+			if c.closed || c.failed != nil {
 				c.mu.Unlock()
 				return
 			}
 			// Only emit cover if buffer is empty (no recent real traffic).
 			if len(c.buf) == 0 {
-				_ = c.flushLocked(true)
+				c.failed = c.flushLocked(true)
 			}
 			c.mu.Unlock()
 		}
