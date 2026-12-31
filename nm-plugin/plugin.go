@@ -194,7 +194,7 @@ func (h *vpnHandler) NeedSecrets(settings map[string]map[string]dbus.Variant) (s
 	vpn := settings["vpn"]
 	secrets, _ := extractStringMap(vpn["secrets"])
 	if secrets["private-key"] == "" {
-		return "private-key", nil
+		return "vpn", nil // the setting that lacks a secret
 	}
 	return "", nil
 }

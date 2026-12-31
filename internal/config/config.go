@@ -15,6 +15,10 @@ import (
 
 // ServerConfig is the YAML config for ghost-server.
 type ServerConfig struct {
+	// Padding sends extra bytes to make the traffic look more like browsing.
+	// It costs bandwidth. Off by default.
+	Padding bool `yaml:"padding"`
+
 	// Listen address for TLS (e.g. ":443").
 	Listen string `yaml:"listen"`
 
@@ -62,6 +66,10 @@ type ServerConfig struct {
 
 // ClientConfig is the YAML config for ghost-client.
 type ClientConfig struct {
+	// Padding sends extra bytes to make the traffic look more like browsing.
+	// It costs bandwidth. Off by default.
+	Padding bool `yaml:"padding"`
+
 	// Server address (host:port).
 	ServerAddr string `yaml:"server_addr"`
 

@@ -18,6 +18,16 @@ type Config struct {
 	// passed through without modification (useful for debugging).
 	Enabled bool
 
+	// Padding sends extra bytes to approach the profile's download:upload
+	// ratio. It costs bandwidth, up to maxPadPerTick per interval.
+	Padding bool
+
+	// Traffic reports the bytes on the wire. Required with Padding.
+	Traffic func() (sent, received int64)
+
+	// Server says which direction this end sends: download if true.
+	Server bool
+
 	// AsymmetryTolerance is the acceptable deviation from the target ratio
 	// (e.g. 0.1 for ±10%). Default 0.15.
 	AsymmetryTolerance float64
@@ -92,7 +102,9 @@ func (s *Shaper) Start() {
 	if !s.cfg.Enabled {
 		return
 	}
-	go s.paddingLoop()
+	if s.cfg.Padding {
+		go s.paddingLoop()
+	}
 	go s.keepaliveLoop()
 }
 
@@ -102,20 +114,6 @@ func (s *Shaper) Stop() {
 	case <-s.stopCh:
 	default:
 		close(s.stopCh)
-	}
-}
-
-// RecordUp records upstream bytes for asymmetry tracking.
-func (s *Shaper) RecordUp(n int) {
-	if s.cfg.Enabled {
-		s.asym.RecordUp(n)
-	}
-}
-
-// RecordDown records downstream bytes for asymmetry tracking.
-func (s *Shaper) RecordDown(n int) {
-	if s.cfg.Enabled {
-		s.asym.RecordDown(n)
 	}
 }
 
@@ -154,8 +152,11 @@ func (s *Shaper) AsymmetryRatio() float64 {
 	return s.asym.CurrentRatio()
 }
 
-// paddingLoop periodically checks the asymmetry ratio and injects PADDING
-// frames to maintain the target.
+// maxPadPerTick bounds the cost of padding, however far off the ratio is.
+const maxPadPerTick = 64 << 10
+
+// paddingLoop injects PADDING frames to approach the target ratio. Each end can
+// only add to its own direction.
 func (s *Shaper) paddingLoop() {
 	ticker := time.NewTicker(s.cfg.paddingInterval())
 	defer ticker.Stop()
@@ -165,29 +166,24 @@ func (s *Shaper) paddingLoop() {
 		case <-s.stopCh:
 			return
 		case <-ticker.C:
+			up, down := s.cfg.Traffic()
+			if s.cfg.Server {
+				up, down = down, up
+			}
+			s.asym.upBytes.Store(up)
+			s.asym.downBytes.Store(down)
 			downPad, upPad := s.asym.PaddingNeeded(s.cfg.tolerance())
+			pad := upPad
+			if s.cfg.Server {
+				pad = downPad
+			}
 
-			// Inject padding in chunks of reasonable size.
 			const maxChunk = 8192
-			pad := downPad + upPad
-			for pad > 0 {
-				chunk := pad
-				if chunk > maxChunk {
-					chunk = maxChunk
-				}
-				if err := s.conn.SendPadding(chunk); err != nil {
+			for pad = min(pad, maxPadPerTick); pad > 0; pad -= maxChunk {
+				if err := s.conn.SendPadding(min(pad, maxChunk)); err != nil {
 					slog.Debug("shaper: padding send error", "error", err)
 					return
 				}
-				// Record the padding in the appropriate direction.
-				if downPad > 0 {
-					s.asym.RecordDown(chunk)
-					downPad -= chunk
-				} else {
-					s.asym.RecordUp(chunk)
-					upPad -= chunk
-				}
-				pad -= chunk
 			}
 		}
 	}
