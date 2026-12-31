@@ -237,7 +237,8 @@ func (r *TunRouter) unregister(ipKey string, myCh chan []byte) {
 // the first error (nil on clean EOF).
 func (r *TunRouter) Bridge(stream *mux.Stream) error {
 	// Read the first packet to discover the client's TUN IP address.
-	first := make([]byte, r.dev.MTU()+100)
+	// The peer's MTU may be larger than ours, so size buffers for any frame.
+	first := make([]byte, mux.MaxPayload)
 	n, err := stream.Read(first)
 	if err != nil {
 		return fmt.Errorf("tun router: read first packet: %w", err)
@@ -277,7 +278,7 @@ func (r *TunRouter) Bridge(stream *mux.Stream) error {
 
 	// stream → TUN: read mux stream and write IP packets to TUN.
 	go func() {
-		buf := make([]byte, r.dev.MTU()+100)
+		buf := make([]byte, mux.MaxPayload)
 		for {
 			n, err := stream.Read(buf)
 			if err != nil {

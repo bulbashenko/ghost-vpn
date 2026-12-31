@@ -440,7 +440,7 @@ func main() {
 	startStreamReader := func(s *tunnelSession) {
 		go func() {
 			defer logger.Debug("stream reader exit", "session", s.id)
-			buf := make([]byte, tunDev.MTU()+100)
+			buf := make([]byte, mux.MaxPayload) // the server's MTU may be larger than ours
 			for {
 				n, rerr := s.stream.Read(buf)
 				if rerr != nil {
