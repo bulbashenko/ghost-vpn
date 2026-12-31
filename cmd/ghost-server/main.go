@@ -303,6 +303,7 @@ func main() {
 			Profile: prof,
 			Enabled: true,
 			Padding: cfg.Padding,
+			Traffic: coalesced.Traffic,
 			Server:  true,
 		})
 		sh.Start()

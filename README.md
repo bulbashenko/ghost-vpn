@@ -23,6 +23,7 @@ If anything other than a valid Ghost client connects — a scanner, a probe, a b
 ## Requirements
 
 - Go 1.27.5+
+- `iptables` and `ip6tables`
 - Linux (TUN interface, netlink). Cross-compile from macOS/Windows for the server.
 - A domain with a valid TLS certificate (Let's Encrypt works).
 
@@ -165,8 +166,9 @@ make install   # ghost-server, ghost-client, ghost-tools → /usr/local/bin
 
 ## NetworkManager integration
 
-A connection needs `dns`. Traffic profiles must be in `/etc/ghost/`. Install
-`nm-plugin/nm-ghost-service.conf` to `/etc/dbus-1/system.d/`.
+A connection needs `dns`. Traffic profiles must be in `/etc/ghost/`.
+`make install-nm-plugin` installs the service, its D-Bus policy and the GTK
+editor; it needs the libnm, GTK 3 and libsecret development packages.
 
 Ghost ships an optional NetworkManager VPN plugin for `nmcli` and GNOME integration.
 

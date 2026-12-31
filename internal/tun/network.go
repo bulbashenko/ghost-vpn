@@ -125,7 +125,7 @@ func SetupRoutes(serverIP, tunGW string) error {
 	savedRoutes.iface = iface
 
 	// Host route to VPN server via original gateway.
-	if out, err := exec.Command("ip", "route", "add",
+	if out, err := exec.Command("ip", "route", "replace",
 		serverIP+"/32", "via", gw, "dev", iface,
 	).CombinedOutput(); err != nil {
 		return fmt.Errorf("tun: add server host route: %s: %w", strings.TrimSpace(string(out)), err)

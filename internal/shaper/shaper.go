@@ -22,6 +22,9 @@ type Config struct {
 	// ratio. It costs bandwidth, up to maxPadPerTick per interval.
 	Padding bool
 
+	// Traffic reports the bytes on the wire. Required with Padding.
+	Traffic func() (sent, received int64)
+
 	// Server says which direction this end sends: download if true.
 	Server bool
 
@@ -163,7 +166,7 @@ func (s *Shaper) paddingLoop() {
 		case <-s.stopCh:
 			return
 		case <-ticker.C:
-			up, down := s.conn.Traffic()
+			up, down := s.cfg.Traffic()
 			if s.cfg.Server {
 				up, down = down, up
 			}

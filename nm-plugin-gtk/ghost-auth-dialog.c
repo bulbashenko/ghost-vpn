@@ -3,6 +3,7 @@
  * key, from the keyring or by asking for it.
  */
 
+#include <locale.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -65,6 +66,7 @@ main(int argc, char *argv[])
         { "reprompt",          'r', 0, G_OPTION_ARG_NONE,   &retry,    NULL, NULL },
         { NULL }
     };
+    setlocale(LC_ALL, "");   /* GOption converts arguments from the locale */
     GOptionContext *context = g_option_context_new(NULL);
     g_option_context_add_main_entries(context, options, NULL);
     g_option_context_set_ignore_unknown_options(context, TRUE);

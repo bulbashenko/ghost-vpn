@@ -72,7 +72,7 @@ func Serve(ln net.Listener, handler http.Handler) error {
 
 // TunnelHandler processes authenticated tunnel requests (POST /api/v1/stream).
 //
-// AuthFunc is called with the request body (Noise msg1). It returns:
+// AuthFunc is called with the Noise msg1 from the handshake cookie. It returns:
 //   - resp: the Noise msg2 response bytes (nil on auth failure)
 //   - conn: a bidirectional stream for tunnel data (nil on auth failure)
 //   - err: non-nil on auth failure

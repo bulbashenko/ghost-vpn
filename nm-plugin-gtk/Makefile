@@ -1,7 +1,6 @@
 PLUGIN  = libnm-vpn-plugin-ghost.so
 SRC     = ghost-nm-plugin.c
 DIALOG  = ghost-auth-dialog
-DIALOG  = ghost-auth-dialog
 
 PKG     = libnm gtk+-3.0
 CFLAGS  = -shared -fPIC -Wall -Wextra -Wno-unused-parameter \

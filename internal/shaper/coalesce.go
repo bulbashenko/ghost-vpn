@@ -5,6 +5,7 @@ import (
 	"io"
 	mathrand "math/rand"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bulbashenko/ghost/internal/mux"
@@ -84,6 +85,7 @@ type CoalescingConn struct {
 	totalFlushes uint64
 	totalPadding uint64
 	totalBytes   uint64
+	received     atomic.Uint64
 }
 
 // NewCoalescingConn wraps inner with write coalescing.
@@ -105,7 +107,9 @@ func NewCoalescingConn(inner io.ReadWriteCloser, cfg CoalesceConfig) *Coalescing
 // remote peer sends data in MTU-sized records anyway because we wrap them
 // the same way on the other side.
 func (c *CoalescingConn) Read(p []byte) (int, error) {
-	return c.inner.Read(p)
+	n, err := c.inner.Read(p)
+	c.received.Add(uint64(n))
+	return n, err
 }
 
 // Write enqueues data into the batch buffer. Flushes when the buffer
@@ -272,4 +276,11 @@ func (c *CoalescingConn) Stats() (flushes, padding, bytes uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.totalFlushes, c.totalPadding, c.totalBytes
+}
+
+// Traffic returns the bytes sent and received on the wire, padding included.
+func (c *CoalescingConn) Traffic() (sent, received int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return int64(c.totalBytes), int64(c.received.Load())
 }

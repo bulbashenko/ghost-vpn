@@ -213,6 +213,8 @@ func main() {
 	// below. Traffic is unfiltered from here until the kill switch is back.
 	if cfg.TUN.KillSwitch {
 		_ = tun.DisableKillSwitch()
+	} else if cfg.TUN.AutoRoutes {
+		tun.UnblockIPv6()
 	}
 
 	// Routes and firewall rules need an address, and name resolution stops
@@ -260,7 +262,6 @@ func main() {
 
 	// The default route moves into the tunnel, so IPv6 would go around it.
 	if cfg.TUN.AutoRoutes && !cfg.TUN.KillSwitch {
-		tun.UnblockIPv6() // a killed run leaves its rules
 		if err := tun.BlockIPv6(tunDev.Name()); err != nil {
 			logger.Error("block ipv6", "error", err)
 			fatal()
@@ -404,6 +405,7 @@ func main() {
 			Profile: prof,
 			Enabled: true,
 			Padding: cfg.Padding,
+			Traffic: coalesced.Traffic,
 		})
 		sh.Start()
 
