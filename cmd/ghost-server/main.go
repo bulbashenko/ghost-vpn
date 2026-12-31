@@ -31,6 +31,10 @@ import (
 	"github.com/bulbashenko/ghost/internal/version"
 )
 
+// rotationGrace is how long a replaced session keeps working. It must be
+// longer than the 3 s the client keeps its own side open.
+const rotationGrace = 5 * time.Second
+
 func main() {
 	var (
 		configPath  = flag.String("config", "/etc/ghost/server.yaml", "path to YAML config")
@@ -133,6 +137,10 @@ func main() {
 	// on dev.Read() and ~50% of packets for each client land in the wrong
 	// session when multiple clients are connected simultaneously.
 	tunRouter := tun.NewTunRouter(tunDev)
+	if err := tunRouter.SetAddressPolicy(cfg.TUN.Address, cfg.ClientIPs); err != nil {
+		logger.Error("client addresses", "error", err)
+		os.Exit(1)
+	}
 
 	// Enable IP forwarding and NAT.
 	subnet, err := tun.SubnetFromAddress(cfg.TUN.Address)
@@ -150,13 +158,16 @@ func main() {
 
 	// activeSessions maps client_pubkey → currently-active server session.
 	// When a new auth comes in from the same pubkey (because the client
-	// rotated its TCP/TLS connection for DPI evasion), we close the old
-	// session BEFORE starting the new one. Otherwise the old session's
-	// bridge goroutine keeps reading from the shared TUN device and steals
-	// reply packets from the new session — Helsinki→Moscow data path
-	// breaks 100%.
+	// rotated its TCP/TLS connection for DPI evasion), the old session stays
+	// open for rotationGrace: the client still sends on it until it gets our
+	// handshake reply, and still reads what is in flight. TunRouter sends
+	// replies to the new session from its first packet on.
 	type serverSession struct {
 		closeOnce sync.Once
+		// retire closes a replaced session, guarded by sessionsMu. Stopping it
+		// also releases the session it holds.
+		retire    *time.Timer
+		seq       uint64 // order of activation, see TunRouter.Bridge
 		coalesced *shaper.CoalescingConn
 		muxConn   *mux.Conn
 		shaperL5  *shaper.Shaper
@@ -167,34 +178,23 @@ func main() {
 	}
 	closeSession := func(s *serverSession) {
 		s.closeOnce.Do(func() {
-			if s.shaperL5 != nil {
-				s.shaperL5.Stop()
-			}
-			if s.muxConn != nil {
-				_ = s.muxConn.Close()
-			}
-			if s.coalesced != nil {
-				_ = s.coalesced.Close()
-			}
-			// Closing the pipes terminates the HTTP bridge io.Copy loops,
-			// which in turn lets the HTTP/2 stream complete cleanly.
-			if s.pipe1W != nil {
-				_ = s.pipe1W.Close()
-			}
-			if s.pipe2W != nil {
-				_ = s.pipe2W.Close()
-			}
-			if s.pipe1R != nil {
-				_ = s.pipe1R.Close()
-			}
-			if s.pipe2R != nil {
-				_ = s.pipe2R.Close()
-			}
+			// Pipes first: a peer that stopped reading leaves writers blocked
+			// in them while holding the coalescer and mux locks.
+			_ = s.pipe1W.Close()
+			_ = s.pipe2W.Close()
+			_ = s.pipe1R.Close()
+			_ = s.pipe2R.Close()
+			s.shaperL5.Stop()
+			_ = s.muxConn.Close()
+			_ = s.coalesced.Close()
 		})
 	}
 
 	var sessionsMu sync.Mutex
 	activeSessions := make(map[string]*serverSession)
+	// At most one per key, so reconnecting fast cannot pile up old sessions.
+	retiringSessions := make(map[string]*serverSession)
+	var sessionSeq uint64
 
 	// Auth callback for the camouflage layer.
 	onAuth := func(msg1 []byte) ([]byte, io.ReadWriteCloser, error) {
@@ -218,17 +218,6 @@ func main() {
 		msg2, session, err := resp.WriteMessage(nil)
 		if err != nil {
 			return nil, nil, err
-		}
-
-		// Kick out any prior session for this client. The old session's
-		// bridge goroutine will exit once its TUN-read loop notices the
-		// stream is gone (next read or write fails).
-		sessionsMu.Lock()
-		if old := activeSessions[clientPub]; old != nil {
-			logger.Info("kicking previous session for client",
-				"client_pubkey", clientPub,
-			)
-			closeSession(old)
 		}
 
 		// Create two pipes for bidirectional data flow:
@@ -255,10 +244,15 @@ func main() {
 			MaxPaddedSize: 1450,
 			CoverInterval: 25 * time.Second,
 		})
+		newSess := &serverSession{}
 		muxConn := mux.NewConn(coalesced, false, func(s *mux.Stream) {
 			logger.Debug("tunnel stream opened", "stream_id", s.ID())
-			if err := tunRouter.Bridge(s); err != nil {
-				logger.Debug("bridge ended", "error", err)
+			if err := tunRouter.Bridge(clientPub, newSess.seq, s); err != nil {
+				logger.Warn("bridge ended", "client_pubkey", clientPub, "error", err)
+			}
+			// Nobody reads the stream any more: drop it so data cannot pile up.
+			if err := s.Close(); err != nil {
+				logger.Debug("close stream", "error", err)
 			}
 		})
 
@@ -268,22 +262,47 @@ func main() {
 		})
 		sh.Start()
 
-		newSess := &serverSession{
-			coalesced: coalesced,
-			muxConn:   muxConn,
-			shaperL5:  sh,
-			pipe1R:    pipe1R,
-			pipe1W:    pipe1W,
-			pipe2R:    pipe2R,
-			pipe2W:    pipe2W,
+		newSess.coalesced, newSess.muxConn, newSess.shaperL5 = coalesced, muxConn, sh
+		newSess.pipe1R, newSess.pipe1W = pipe1R, pipe1W
+		newSess.pipe2R, newSess.pipe2W = pipe2R, pipe2W
+		// Swap under the lock, close outside it: one slow session must never
+		// block authentication of other clients.
+		sessionsMu.Lock()
+		old := activeSessions[clientPub]
+		var stale *serverSession
+		if old != nil {
+			stale = retiringSessions[clientPub]
+			retiringSessions[clientPub] = old
+			old.retire = time.AfterFunc(rotationGrace, func() {
+				sessionsMu.Lock()
+				if retiringSessions[clientPub] == old {
+					delete(retiringSessions, clientPub)
+				}
+				sessionsMu.Unlock()
+				closeSession(old)
+			})
+			if stale != nil {
+				stale.retire.Stop()
+			}
 		}
+		sessionSeq++
+		newSess.seq = sessionSeq // no stream exists before onAuth returns
 		activeSessions[clientPub] = newSess
 		sessionsMu.Unlock()
+		if stale != nil {
+			closeSession(stale)
+		}
+		if old != nil {
+			logger.Info("retiring previous session for client",
+				"client_pubkey", clientPub,
+			)
+		}
 
 		// When this session's mux dies (client disconnect, kicked, error),
 		// remove it from the active map so the entry doesn't leak.
 		go func() {
 			<-muxConn.Done()
+			closeSession(newSess)
 			sessionsMu.Lock()
 			if activeSessions[clientPub] == newSess {
 				delete(activeSessions, clientPub)
@@ -345,7 +364,7 @@ type pipeReadWriter struct {
 }
 
 func (p *pipeReadWriter) Read(b []byte) (int, error)  { return p.r.Read(b) }
-func (p *pipeReadWriter) Write(b []byte) (int, error)  { return p.w.Write(b) }
+func (p *pipeReadWriter) Write(b []byte) (int, error) { return p.w.Write(b) }
 func (p *pipeReadWriter) Close() error {
 	if c, ok := p.r.(io.Closer); ok {
 		c.Close()
