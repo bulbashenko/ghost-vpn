@@ -53,12 +53,21 @@ type tunnelSession struct {
 	closed    chan struct{}
 }
 
+// closeTimeout bounds how long close waits for the peer to take the last frames.
+const closeTimeout = 2 * time.Second
+
 func (s *tunnelSession) close() {
 	select {
 	case <-s.closed:
 		return
 	default:
 		close(s.closed)
+	}
+	// If the link is dead, a blocked write holds the locks that the steps
+	// below need. Closing the connection releases it.
+	if s.conn != nil {
+		force := time.AfterFunc(closeTimeout, func() { _ = s.conn.Close() })
+		defer force.Stop()
 	}
 	if s.shaperL5 != nil {
 		s.shaperL5.Stop()
