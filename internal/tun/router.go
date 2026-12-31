@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"sync"
 
 	"github.com/bulbashenko/ghost/internal/mux"
@@ -157,14 +158,31 @@ type TunRouter struct {
 	dev *Device
 
 	mu     sync.RWMutex
-	routes map[string]chan []byte // raw IP bytes (4 or 16 bytes) → per-client inbound channel
+	routes map[string]*route // raw IP bytes → route of the session that holds it
+
+	// Address ownership, see SetAddressPolicy and register.
+	subnet  *net.IPNet
+	self    net.IP
+	static  map[string]string // owner → configured IP bytes
+	ownerIP map[string]string // owner → IP bytes, kept for the process lifetime
+	ipOwner map[string]string // IP bytes → owner
+}
+
+// route delivers packets to one Bridge. ch is never closed: readLoop may be
+// sending on it at any moment.
+type route struct {
+	ch  chan []byte
+	seq uint64 // of the session, higher is newer
 }
 
 // NewTunRouter creates a TunRouter and starts its single background TUN reader.
 func NewTunRouter(dev *Device) *TunRouter {
 	r := &TunRouter{
-		dev:    dev,
-		routes: make(map[string]chan []byte),
+		dev:     dev,
+		routes:  make(map[string]*route),
+		static:  make(map[string]string),
+		ownerIP: make(map[string]string),
+		ipOwner: make(map[string]string),
 	}
 	go r.readLoop()
 	return r
@@ -191,7 +209,7 @@ func (r *TunRouter) readLoop() {
 		}
 
 		r.mu.RLock()
-		ch, ok := r.routes[dst]
+		rt, ok := r.routes[dst]
 		r.mu.RUnlock()
 
 		if !ok {
@@ -203,76 +221,134 @@ func (r *TunRouter) readLoop() {
 		copy(pkt, buf[:n])
 
 		select {
-		case ch <- pkt:
+		case rt.ch <- pkt:
 		default:
 			// Per-client queue full: tail-drop.
 		}
 	}
 }
 
-func (r *TunRouter) register(ipKey string) chan []byte {
-	ch := make(chan []byte, tunWriteQueue)
+// SetAddressPolicy restricts client addresses to IPv4 hosts of cidr (the
+// server TUN address, e.g. "10.7.0.1/24") and pins the addresses listed in
+// static (client key → IP) to their keys. Call it before the first Bridge.
+func (r *TunRouter) SetAddressPolicy(cidr string, static map[string]string) error {
+	self, subnet, err := net.ParseCIDR(cidr)
+	if err != nil {
+		return fmt.Errorf("tun router: parse %q: %w", cidr, err)
+	}
 	r.mu.Lock()
-	r.routes[ipKey] = ch
-	r.mu.Unlock()
-	return ch
+	defer r.mu.Unlock()
+	r.subnet, r.self = subnet, self.To4()
+	for owner, s := range static {
+		ip := net.ParseIP(s).To4()
+		if ip == nil || !subnet.Contains(ip) || ip.Equal(self) {
+			return fmt.Errorf("tun router: client address %q is not a usable host of %s", s, subnet)
+		}
+		if other, taken := r.ipOwner[string(ip)]; taken {
+			return fmt.Errorf("tun router: address %s assigned to both %s and %s", ip, other, owner)
+		}
+		r.static[owner], r.ipOwner[string(ip)] = string(ip), owner
+	}
+	return nil
 }
 
-// unregister removes the channel for ipKey only if it still matches myCh.
-// This prevents a departing session from closing a channel that was already
-// replaced by a new session for the same client IP (session rotation race).
-func (r *TunRouter) unregister(ipKey string, myCh chan []byte) {
+// usable reports whether ipKey may be a client address at all.
+func (r *TunRouter) usable(ipKey string) bool {
+	if len(ipKey) != net.IPv4len {
+		return false
+	}
+	ip := net.IP(ipKey)
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.subnet == nil || (r.subnet.Contains(ip) && !ip.Equal(r.self))
+}
+
+// register gives ipKey to owner. An owner keeps one address until the server
+// restarts, so another key cannot take it over, live or between reconnects.
+//
+// The route goes to the newest session: a late first packet on a session that
+// was already replaced must not take it back.
+func (r *TunRouter) register(owner, ipKey string, seq uint64) (*route, error) {
 	r.mu.Lock()
-	if r.routes[ipKey] == myCh {
+	defer r.mu.Unlock()
+	if other, taken := r.ipOwner[ipKey]; taken && other != owner {
+		return nil, fmt.Errorf("tun router: address %s belongs to another client", net.IP(ipKey))
+	}
+	if fixed, ok := r.static[owner]; ok && fixed != ipKey {
+		return nil, fmt.Errorf("tun router: client is configured for %s", net.IP(fixed))
+	}
+	if held, ok := r.ownerIP[owner]; ok && held != ipKey {
+		return nil, fmt.Errorf("tun router: client already holds %s", net.IP(held))
+	}
+	r.ownerIP[owner], r.ipOwner[ipKey] = ipKey, owner
+	rt := &route{ch: make(chan []byte, tunWriteQueue), seq: seq}
+	if cur := r.routes[ipKey]; cur == nil || cur.seq <= seq {
+		r.routes[ipKey] = rt
+	}
+	return rt, nil
+}
+
+// unregister removes the route only if it is still rt: a newer session of the
+// same client may have replaced it.
+func (r *TunRouter) unregister(ipKey string, rt *route) {
+	r.mu.Lock()
+	if r.routes[ipKey] == rt {
 		delete(r.routes, ipKey)
 	}
 	r.mu.Unlock()
-	// Always close our own channel so the TUN→stream goroutine can exit.
-	close(myCh)
 }
 
-// Bridge bridges a mux stream bidirectionally through the TUN device.
-// The client's TUN IP is learned from the source IP of the first IP packet
-// received from the stream. Bridge blocks until the session ends and returns
-// the first error (nil on clean EOF).
-func (r *TunRouter) Bridge(stream *mux.Stream) error {
-	// Read the first packet to discover the client's TUN IP address.
+// Bridge bridges a mux stream bidirectionally through the TUN device for the
+// client identified by owner (its static public key). The client's TUN IP is
+// the source of its first acceptable IPv4 packet; later packets with another
+// source are dropped. seq orders the sessions of one client. Bridge blocks until the session ends and returns the
+// first error (nil on clean EOF).
+func (r *TunRouter) Bridge(owner string, seq uint64, stream *mux.Stream) error {
 	first := make([]byte, r.dev.MTU()+100)
-	n, err := stream.Read(first)
-	if err != nil {
-		return fmt.Errorf("tun router: read first packet: %w", err)
-	}
-	first = first[:n]
-
-	srcKey := srcIPKey(first)
-	if srcKey == "" {
-		return fmt.Errorf("tun router: first packet is not a valid IP packet (len=%d)", n)
+	var srcKey string
+	for {
+		n, err := stream.Read(first[:cap(first)])
+		if err != nil {
+			return fmt.Errorf("tun router: read first packet: %w", err)
+		}
+		first = first[:n]
+		if isValidIPPacket(first) && r.usable(srcIPKey(first)) {
+			srcKey = srcIPKey(first)
+			break
+		}
 	}
 
 	// Register this client before forwarding the first packet so that any
 	// immediate reply from the TUN side lands in our channel.
-	inbound := r.register(srcKey)
-	defer r.unregister(srcKey, inbound)
+	rt, err := r.register(owner, srcKey, seq)
+	if err != nil {
+		return err
+	}
+	done := make(chan struct{})
+	defer func() {
+		r.unregister(srcKey, rt)
+		close(done)
+	}()
 
-	// Forward the first packet to TUN.
-	if isValidIPPacket(first) {
-		if _, err := r.dev.Write(first); err != nil {
-			slog.Error("tun router: write first packet", "error", err)
-		}
+	if _, err := r.dev.Write(first); err != nil {
+		slog.Error("tun router: write first packet", "error", err)
 	}
 
 	errc := make(chan error, 2)
 
 	// TUN → stream: drain per-client inbound channel and write to mux stream.
 	go func() {
-		for pkt := range inbound {
-			if _, err := stream.Write(pkt); err != nil {
-				errc <- err
+		for {
+			select {
+			case <-done:
 				return
+			case pkt := <-rt.ch:
+				if _, err := stream.Write(pkt); err != nil {
+					errc <- err
+					return
+				}
 			}
 		}
-		// Channel was closed by unregister — normal shutdown path.
-		errc <- nil
 	}()
 
 	// stream → TUN: read mux stream and write IP packets to TUN.
@@ -292,6 +368,9 @@ func (r *TunRouter) Bridge(stream *mux.Stream) error {
 				continue
 			}
 			pkt := buf[:n]
+			if isValidIPPacket(pkt) && srcIPKey(pkt) != srcKey {
+				continue // spoofed source
+			}
 			if !isValidIPPacket(pkt) {
 				hdr := pkt
 				if len(hdr) > 32 {

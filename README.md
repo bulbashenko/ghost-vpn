@@ -81,6 +81,19 @@ tun:
   mtu:     1400
 ```
 
+Unknown keys in either config file stop the program at startup.
+
+A client key keeps the first tunnel address it uses until the server restarts,
+and another key cannot take it. To reserve addresses in advance (recommended),
+list them by public key:
+
+```yaml
+client_ips:
+  "CLIENT_PUBLIC_KEY": "10.7.0.2"
+```
+
+Give every client its own key and address.
+
 ### 3. Client config
 
 Copy `examples/client.yaml`:

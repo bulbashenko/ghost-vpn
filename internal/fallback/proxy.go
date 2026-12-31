@@ -23,6 +23,7 @@ import (
 type Proxy struct {
 	target *url.URL
 	rp     *httputil.ReverseProxy
+	slots  chan struct{}
 }
 
 // New creates a fallback reverse proxy to the given target URL (e.g.
@@ -57,12 +58,21 @@ func New(target string) (*Proxy, error) {
 	// Sanitize response headers before sending them to the prober.
 	rp.ModifyResponse = sanitizeResponse
 
-	return &Proxy{target: u, rp: rp}, nil
+	return &Proxy{target: u, rp: rp, slots: make(chan struct{}, maxInFlight)}, nil
 }
+
+// maxInFlight bounds a proxy loop: every hop back into this server holds a slot.
+const maxInFlight = 256
 
 // ServeHTTP forwards the request to the fallback target.
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	p.rp.ServeHTTP(w, r)
+	select {
+	case p.slots <- struct{}{}:
+		defer func() { <-p.slots }()
+		p.rp.ServeHTTP(w, r)
+	default:
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}
 }
 
 // Target returns the configured fallback URL.

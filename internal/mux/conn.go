@@ -35,16 +35,17 @@ type Conn struct {
 	// onStream is called when the peer opens a new stream. If nil, new
 	// streams from the peer are rejected.
 	onStream func(*Stream)
+	handlers int // running onStream calls, guarded by streamMu
 
 	done      chan struct{}
 	closeErr  error
 	closeOnce sync.Once
 
-	// lastPongUnix is updated (atomically) whenever a PING echo arrives.
-	// pingLoop compares it against the latest pingSentUnix to detect
-	// missed echoes.
-	lastPongUnix atomic.Int64
-	pingSentUnix atomic.Int64
+	// lastPong is updated (atomically) whenever a PING echo arrives.
+	// pingLoop compares it against the latest pingSent to detect missed
+	// echoes. Both are in Unix nanoseconds.
+	lastPong atomic.Int64
+	pingSent atomic.Int64
 }
 
 // NewConn creates a multiplexed connection over the given transport.
@@ -65,21 +66,22 @@ func NewConn(rw io.ReadWriter, isClient bool, onStream func(*Stream)) *Conn {
 	} else {
 		c.nextID = 2 // even
 	}
-	now := time.Now().Unix()
-	c.lastPongUnix.Store(now)
-	c.pingSentUnix.Store(now)
+	now := time.Now().UnixNano()
+	c.lastPong.Store(now)
+	c.pingSent.Store(now)
 	go c.readLoop()
-	go c.pingLoop()
+	go c.pingLoop(PingInterval, PingTimeout)
 	return c
 }
 
-// pingLoop sends a PING every PingInterval and closes the connection if
-// no echo arrives within PingInterval+PingTimeout. Both sides run this;
+// pingLoop sends a PING every interval and closes the connection if no echo
+// arrives within timeout, checked at the next tick. Both sides run this;
 // the dispatch() handler echoes any PING back so each side can use its
 // own loop independently.
-func (c *Conn) pingLoop() {
-	ticker := time.NewTicker(PingInterval)
+func (c *Conn) pingLoop(interval, timeout time.Duration) {
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	var writing atomic.Bool
 
 	for {
 		select {
@@ -88,26 +90,25 @@ func (c *Conn) pingLoop() {
 		case <-ticker.C:
 		}
 
-		// If the previous ping was never answered within
-		// PingInterval+PingTimeout, the transport is dead.
-		sent := c.pingSentUnix.Load()
-		pong := c.lastPongUnix.Load()
-		if sent > pong {
-			deadline := time.Unix(sent, 0).Add(PingTimeout)
-			if time.Now().After(deadline) {
-				c.closeErr = fmt.Errorf("mux: ping timeout (no echo for %s)",
-					time.Since(time.Unix(sent, 0)).Round(time.Second))
-				_ = c.Close()
-				return
-			}
-		}
-
-		if err := c.SendPing(); err != nil {
-			c.closeErr = fmt.Errorf("mux: ping write failed: %w", err)
+		// If the previous ping was never answered, the transport is dead. The
+		// same goes for one that is still not written, whatever the peer claims.
+		sent := c.pingSent.Load()
+		if age := time.Since(time.Unix(0, sent)); (writing.Load() || sent > c.lastPong.Load()) && age > timeout {
+			c.closeErr = fmt.Errorf("mux: ping timeout (no echo for %s)", age.Round(time.Second))
 			_ = c.Close()
 			return
 		}
-		c.pingSentUnix.Store(time.Now().Unix())
+
+		// On a dead link the write blocks behind queued data. Record the
+		// ping first and send it aside, so that it still counts as missed.
+		c.pingSent.Store(time.Now().UnixNano())
+		writing.Store(true)
+		go func() {
+			if err := c.SendPing(); err != nil {
+				_ = c.Close()
+			}
+			writing.Store(false)
+		}()
 	}
 }
 
@@ -165,6 +166,9 @@ func (c *Conn) SendPadding(n int) error {
 	})
 }
 
+// maxStreams bounds the streams a peer can hold open. The client uses one.
+const maxStreams = 64
+
 // Close terminates the connection and all streams.
 func (c *Conn) Close() error {
 	c.closeOnce.Do(func() {
@@ -209,12 +213,31 @@ func (c *Conn) dispatch(f *Frame) {
 
 	case TypeStreamOpen:
 		c.streamMu.Lock()
+		// Close has already delivered EOF to the streams it saw; a later one
+		// would leave its handler reading forever.
+		select {
+		case <-c.done:
+			c.streamMu.Unlock()
+			return
+		default:
+		}
+		// Count handlers too: the peer can close a stream long before its
+		// handler returns, for example while its last write is blocked.
+		_, dup := c.streams[f.StreamID]
+		if dup || c.onStream == nil || len(c.streams) >= maxStreams || c.handlers >= maxStreams {
+			c.streamMu.Unlock()
+			return
+		}
+		c.handlers++
 		s := newStream(f.StreamID, c)
 		c.streams[f.StreamID] = s
 		c.streamMu.Unlock()
-		if c.onStream != nil {
-			go c.onStream(s)
-		}
+		go func() {
+			c.onStream(s)
+			c.streamMu.Lock()
+			c.handlers--
+			c.streamMu.Unlock()
+		}()
 
 	case TypeStreamClose:
 		c.streamMu.Lock()
@@ -239,7 +262,7 @@ func (c *Conn) dispatch(f *Frame) {
 
 	case TypePong:
 		// Liveness reply — refresh the deadline.
-		c.lastPongUnix.Store(time.Now().Unix())
+		c.lastPong.Store(time.Now().UnixNano())
 
 	case TypePadding:
 		// Discard — this is L5 traffic shaping padding.
