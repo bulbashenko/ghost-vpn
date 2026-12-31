@@ -12,6 +12,7 @@
 package fallback
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -31,13 +32,15 @@ type Proxy struct {
 // headers to make the forwarded response indistinguishable from a direct
 // connection to the target.
 func New(target string) (*Proxy, error) {
+	if !strings.Contains(target, "://") {
+		target = "https://" + target
+	}
 	u, err := url.Parse(target)
 	if err != nil {
 		return nil, err
 	}
-	// Ensure scheme is present.
-	if u.Scheme == "" {
-		u.Scheme = "https"
+	if u.Host == "" {
+		return nil, fmt.Errorf("fallback: no host in target %q", target)
 	}
 
 	rp := httputil.NewSingleHostReverseProxy(u)

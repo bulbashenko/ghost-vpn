@@ -100,3 +100,23 @@ func TestProxy_Target(t *testing.T) {
 		t.Fatalf("target=%v", proxy.Target())
 	}
 }
+
+func TestNew_TargetWithoutScheme(t *testing.T) {
+	for target, want := range map[string]string{
+		"example.com":        "https://example.com",
+		"127.0.0.1:8080":     "https://127.0.0.1:8080",
+		"http://example.com": "http://example.com",
+	} {
+		p, err := New(target)
+		if err != nil {
+			t.Errorf("New(%q): %v", target, err)
+			continue
+		}
+		if p.Target().Host == "" || p.Target().String() != want {
+			t.Errorf("New(%q): target %q, want %q", target, p.Target(), want)
+		}
+	}
+	if _, err := New("https://"); err == nil {
+		t.Error("New accepted a target without a host")
+	}
+}

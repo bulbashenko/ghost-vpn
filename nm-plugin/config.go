@@ -19,7 +19,7 @@ type clientConfig struct {
 	UserAgent       string    `yaml:"user_agent,omitempty"`
 	TunnelPath      string    `yaml:"tunnel_path,omitempty"`
 	ProfilePath     string    `yaml:"profile_path,omitempty"`
-	ConnLifetimeSec int       `yaml:"conn_lifetime_sec,omitempty"`
+	ConnLifetimeSec int       `yaml:"conn_lifetime_sec"`
 	TUN             tunConfig `yaml:"tun"`
 }
 
@@ -99,6 +99,7 @@ func buildClientConfig(data, secrets map[string]string) (*clientConfig, error) {
 			cfg.TUN.DNS = append(cfg.TUN.DNS, d)
 		}
 	}
+	cfg.ConnLifetimeSec = 90
 	if lt := get("conn-lifetime-sec"); lt != "" {
 		if n, err := strconv.Atoi(lt); err == nil {
 			cfg.ConnLifetimeSec = n

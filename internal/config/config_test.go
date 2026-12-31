@@ -166,3 +166,28 @@ func TestTUNConfig_Defaults(t *testing.T) {
 		t.Errorf("mtu=%d", tc.MTU)
 	}
 }
+
+func TestLoadClient_ConnLifetime(t *testing.T) {
+	base := `
+server_addr: "example.com:443"
+private_key: x
+server_public_key: y
+tun: {address: "10.7.0.2/24"}
+`
+	for line, want := range map[string]int{
+		"":                       90,
+		"conn_lifetime_sec: 0":   0,
+		"conn_lifetime_sec: -1":  0,
+		"conn_lifetime_sec: 300": 300,
+	} {
+		path := filepath.Join(t.TempDir(), "client.yaml")
+		os.WriteFile(path, []byte(base+line), 0644)
+		cfg, err := LoadClient(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := cfg.ConnLifetime(); got != want {
+			t.Errorf("%q: lifetime %d, want %d", line, got, want)
+		}
+	}
+}

@@ -247,3 +247,23 @@ func TestDialMultipleFingerprints(t *testing.T) {
 		})
 	}
 }
+
+// Every random fingerprint must be usable for the tunnel: TLS 1.3 and HTTP/2.
+func TestRandomFingerprintAlwaysConnects(t *testing.T) {
+	addr := startEchoServer(t, selfSignedCert(t))
+	for i := range 200 {
+		conn, err := Dial(context.Background(), &DialerConfig{
+			ServerAddr:         addr,
+			SNI:                "localhost",
+			Fingerprint:        FingerprintRandomized,
+			InsecureSkipVerify: true,
+		})
+		if err != nil {
+			t.Fatalf("attempt %d: %v", i, err)
+		}
+		if proto := conn.ConnectionState().NegotiatedProtocol; proto != "h2" {
+			t.Fatalf("attempt %d: ALPN %q, want h2", i, proto)
+		}
+		conn.Close()
+	}
+}
