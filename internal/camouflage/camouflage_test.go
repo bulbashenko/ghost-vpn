@@ -2,6 +2,7 @@ package camouflage
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/binary"
 	"io"
 	"net/http"
@@ -29,7 +30,7 @@ func TestRouter_TunnelPathRouted(t *testing.T) {
 
 	router := NewRouter(tunnel, fallback)
 
-	req := httptest.NewRequest("POST", TunnelPath, bytes.NewReader(lengthPrefixed([]byte("noise-msg1"))))
+	req := handshakeRequest("noise-msg1")
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 
@@ -90,7 +91,7 @@ func TestTunnelHandler_AuthSuccess(t *testing.T) {
 
 	handler := TunnelHandler(onAuth, fallback)
 
-	req := httptest.NewRequest("POST", TunnelPath, bytes.NewReader(lengthPrefixed([]byte("noise-msg1"))))
+	req := handshakeRequest("noise-msg1")
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 
@@ -123,7 +124,7 @@ func TestTunnelHandler_AuthFailure_FallsThrough(t *testing.T) {
 
 	handler := TunnelHandler(onAuth, fallback)
 
-	req := httptest.NewRequest("POST", TunnelPath, bytes.NewReader(lengthPrefixed([]byte("garbage-data"))))
+	req := handshakeRequest("garbage-data")
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 
@@ -187,7 +188,7 @@ func TestRouter_FullIntegration(t *testing.T) {
 	tunnelStrict := TunnelHandler(garbage, fallback)
 	routerStrict := NewRouter(tunnelStrict, fallback)
 
-	req2 := httptest.NewRequest("POST", TunnelPath, bytes.NewReader(lengthPrefixed([]byte("random-garbage"))))
+	req2 := handshakeRequest("random-garbage")
 	rec2 := httptest.NewRecorder()
 	routerStrict.ServeHTTP(rec2, req2)
 	body2, _ := io.ReadAll(rec2.Result().Body)
@@ -196,7 +197,7 @@ func TestRouter_FullIntegration(t *testing.T) {
 	}
 
 	// Test: legitimate client hitting POST /api/v1/stream with valid auth
-	req3 := httptest.NewRequest("POST", TunnelPath, bytes.NewReader(lengthPrefixed([]byte("valid-noise-msg1"))))
+	req3 := handshakeRequest("valid-noise-msg1")
 	rec3 := httptest.NewRecorder()
 	router.ServeHTTP(rec3, req3)
 	if rec3.Result().StatusCode != http.StatusOK {
@@ -246,4 +247,10 @@ func TestClientConfig_Defaults(t *testing.T) {
 	if cfg.serverURL() != want {
 		t.Fatalf("serverURL=%q, want %q", cfg.serverURL(), want)
 	}
+}
+
+func handshakeRequest(msg1 string) *http.Request {
+	req := httptest.NewRequest("POST", TunnelPath, nil)
+	req.AddCookie(&http.Cookie{Name: handshakeCookie, Value: base64.RawURLEncoding.EncodeToString([]byte(msg1))})
+	return req
 }

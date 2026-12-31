@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"math/rand"
@@ -304,15 +305,6 @@ func TestTunnel_FallbackOnBadAuth(t *testing.T) {
 func handshakeH2C(ctx context.Context, transport *http2.Transport, addr string, msg1 []byte) ([]byte, io.ReadWriteCloser, error) {
 	pr, pw := io.Pipe()
 
-	// Write length-prefixed msg1.
-	go func() {
-		buf := make([]byte, 2+len(msg1))
-		buf[0] = byte(len(msg1) >> 8)
-		buf[1] = byte(len(msg1))
-		copy(buf[2:], msg1)
-		pw.Write(buf)
-	}()
-
 	url := "http://" + addr + camouflage.TunnelPath
 	req, err := http.NewRequestWithContext(ctx, "POST", url, pr)
 	if err != nil {
@@ -320,6 +312,7 @@ func handshakeH2C(ctx context.Context, transport *http2.Transport, addr string, 
 		return nil, nil, err
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
+	req.AddCookie(&http.Cookie{Name: "session", Value: base64.RawURLEncoding.EncodeToString(msg1)})
 
 	client := &http.Client{Transport: transport}
 	resp, err := client.Do(req)

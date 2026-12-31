@@ -51,7 +51,11 @@ install: build-linux
 	install -Dm755 $(BIN_DIR)/ghost-tools-linux  /usr/local/bin/ghost-tools
 
 install-nm-plugin: build-nm-plugin-linux build-nm-plugin-gtk
-	sudo bash scripts/install-nm-plugin.sh $(BIN_DIR)/nm-ghost-service-linux
+	sudo install -Dm755 $(BIN_DIR)/ghost-client-linux /usr/local/bin/ghost-client
+	sudo install -Dm755 $(BIN_DIR)/nm-ghost-service-linux /usr/local/bin/nm-ghost-service
+	sudo install -Dm644 nm-plugin/nm-ghost-service.conf /usr/share/dbus-1/system.d/nm-ghost-service.conf
+	sudo install -Dm644 nm-plugin/nm-ghost-service.name /usr/lib/NetworkManager/VPN/nm-ghost-service.name
+	sudo $(MAKE) -C nm-plugin-gtk install
 
 # ── Development ───────────────────────────────────────────────────────────────
 

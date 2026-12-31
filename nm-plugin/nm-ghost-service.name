@@ -1,0 +1,10 @@
+[VPN Connection]
+name=ghost
+service=org.freedesktop.NetworkManager.ghost
+program=/usr/local/bin/nm-ghost-service
+
+[libnm]
+plugin=libnm-vpn-plugin-ghost.so
+
+[GNOME]
+auth-dialog=/usr/local/libexec/ghost-auth-dialog
