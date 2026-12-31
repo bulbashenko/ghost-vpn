@@ -100,12 +100,19 @@ type vpnHandler struct{ p *Plugin }
 
 // Connect is called by NM to establish the VPN.
 // connection is a{sa{sv}}: outer key = settings group ("vpn", "ipv4", …).
-func (h *vpnHandler) Connect(connection map[string]map[string]dbus.Variant, _ map[string]dbus.Variant) *dbus.Error {
+func (h *vpnHandler) Connect(sender dbus.Sender, connection map[string]map[string]dbus.Variant, _ map[string]dbus.Variant) *dbus.Error {
+	if err := h.p.onlyRoot(sender); err != nil {
+		return err
+	}
 	h.p.mu.Lock()
 	defer h.p.mu.Unlock()
 
 	if h.p.state == stateStarted || h.p.state == stateStarting {
 		return dbusErr("already connected")
+	}
+	// The old process still owns the routes and the temporary config.
+	if h.p.proc != nil {
+		return dbusErr("the previous connection is still stopping")
 	}
 
 	vpnSection, ok := connection["vpn"]
@@ -178,8 +185,8 @@ func (h *vpnHandler) Connect(connection map[string]map[string]dbus.Variant, _ ma
 }
 
 // ConnectInteractive is the interactive variant; we treat it identically.
-func (h *vpnHandler) ConnectInteractive(connection map[string]map[string]dbus.Variant, details map[string]dbus.Variant) *dbus.Error {
-	return h.Connect(connection, details)
+func (h *vpnHandler) ConnectInteractive(sender dbus.Sender, connection map[string]map[string]dbus.Variant, details map[string]dbus.Variant) *dbus.Error {
+	return h.Connect(sender, connection, details)
 }
 
 // NeedSecrets returns the name of the first missing secret, or "" if all present.
@@ -193,7 +200,10 @@ func (h *vpnHandler) NeedSecrets(settings map[string]map[string]dbus.Variant) (s
 }
 
 // Disconnect stops ghost-client and cleans up.
-func (h *vpnHandler) Disconnect() *dbus.Error {
+func (h *vpnHandler) Disconnect(sender dbus.Sender) *dbus.Error {
+	if err := h.p.onlyRoot(sender); err != nil {
+		return err
+	}
 	h.p.mu.Lock()
 	defer h.p.mu.Unlock()
 
@@ -253,6 +263,16 @@ func (ph *propsHandler) GetAll(iface string) (map[string]dbus.Variant, *dbus.Err
 
 func (ph *propsHandler) Set(_, _ string, _ dbus.Variant) *dbus.Error {
 	return dbus.MakeFailedError(fmt.Errorf("read-only"))
+}
+
+// onlyRoot refuses callers other than root, which NetworkManager runs as.
+func (p *Plugin) onlyRoot(sender dbus.Sender) *dbus.Error {
+	var uid uint32
+	err := p.conn.BusObject().Call("org.freedesktop.DBus.GetConnectionUnixUser", 0, string(sender)).Store(&uid)
+	if err != nil || uid != 0 {
+		return dbusErr("not authorized")
+	}
+	return nil
 }
 
 // ── Internal helpers ───────────────────────────────────────────────────────

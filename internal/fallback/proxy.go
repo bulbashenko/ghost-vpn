@@ -51,15 +51,19 @@ func New(target string) (*Proxy, error) {
 	rp.Director = func(req *http.Request) {
 		origDirector(req)
 		req.Host = u.Host
-		// Remove headers that reveal proxying.
-		req.Header.Del("X-Forwarded-For")
+		// Remove headers that reveal proxying. The nil entry also stops
+		// ReverseProxy from adding the visitor's address.
+		req.Header["X-Forwarded-For"] = nil
 		req.Header.Del("X-Forwarded-Proto")
 		req.Header.Del("X-Forwarded-Host")
 		req.Header.Del("X-Real-Ip")
 	}
 
-	// Sanitize response headers before sending them to the prober.
-	rp.ModifyResponse = sanitizeResponse
+	// Responses pass through as the site sent them. Decompressing them would
+	// change their length and headers.
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DisableCompression = true
+	rp.Transport = transport
 
 	return &Proxy{target: u, rp: rp, slots: make(chan struct{}, maxInFlight)}, nil
 }
@@ -81,34 +85,4 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // Target returns the configured fallback URL.
 func (p *Proxy) Target() *url.URL {
 	return p.target
-}
-
-// sanitizeResponse strips headers from the upstream response that could
-// reveal the presence of a reverse proxy.
-func sanitizeResponse(resp *http.Response) error {
-	// Remove hop-by-hop / proxy-revealing headers that the upstream might
-	// have added. A real direct connection would never have these.
-	for _, h := range []string{
-		"Via",
-		"X-Forwarded-For",
-		"X-Forwarded-Proto",
-		"X-Forwarded-Host",
-		"X-Real-Ip",
-	} {
-		resp.Header.Del(h)
-	}
-
-	// If the upstream returns a Server header, keep it — that's what a
-	// prober expects to see from the real site. We only strip our own
-	// fingerprints.
-	// Remove any accidental "ghost" mentions (defense in depth).
-	for key, vals := range resp.Header {
-		for i, v := range vals {
-			if strings.Contains(strings.ToLower(v), "ghost") {
-				resp.Header[key][i] = ""
-			}
-		}
-	}
-
-	return nil
 }

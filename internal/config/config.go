@@ -5,7 +5,10 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"log/slog"
+	"net"
 	"os"
+	"runtime"
 
 	"gopkg.in/yaml.v3"
 )
@@ -30,6 +33,10 @@ type ServerConfig struct {
 	// valid Noise IK handshake connect. Dangerous — set only for testing or
 	// when all clients are pre-shared via the Noise static key.
 	AllowAll bool `yaml:"allow_all"`
+
+	// AllowPrivate lets clients reach private and link-local networks, each
+	// other and every service of the server. Off by default.
+	AllowPrivate bool `yaml:"allow_private"`
 
 	// ClientIPs optionally pins a tunnel address to a client public key.
 	// Without an entry, the first address a key uses stays with it until the
@@ -184,12 +191,20 @@ func (t *TUNConfig) applyDefaults() {
 	}
 }
 
+// warnIfShared points out a config, with its private key, that others can read.
+func warnIfShared(path string) {
+	if info, err := os.Stat(path); err == nil && runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
+		slog.Warn("config holds a private key and is readable by other users, run chmod 600", "path", path)
+	}
+}
+
 // LoadServer reads and parses a server YAML config file.
 func LoadServer(path string) (*ServerConfig, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("config: read %s: %w", path, err)
 	}
+	warnIfShared(path)
 	var cfg ServerConfig
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
@@ -209,6 +224,7 @@ func LoadClient(path string) (*ClientConfig, error) {
 	if err != nil {
 		return nil, fmt.Errorf("config: read %s: %w", path, err)
 	}
+	warnIfShared(path)
 	cfg := ClientConfig{ConnLifetimeSec: defaultConnLifetimeSec}
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
@@ -253,6 +269,11 @@ func (c *ClientConfig) validate() error {
 	}
 	if c.TUN.Address == "" {
 		return fmt.Errorf("config: client.tun.address is required")
+	}
+	for _, d := range c.TUN.DNS {
+		if net.ParseIP(d).To4() == nil {
+			return fmt.Errorf("config: client.tun.dns: %q is not an IPv4 address", d)
+		}
 	}
 	return nil
 }

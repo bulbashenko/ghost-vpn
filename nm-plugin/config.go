@@ -2,8 +2,15 @@ package ghostnm
 
 import (
 	"fmt"
+	"net"
+	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 )
+
+// profileDir holds the traffic profiles a connection may name.
+const profileDir = "/etc/ghost/"
 
 // clientConfig mirrors internal/config.ClientConfig for YAML serialisation.
 // It lives here to avoid importing internal/ from the nm-plugin package and to
@@ -88,15 +95,32 @@ func buildClientConfig(data, secrets map[string]string) (*clientConfig, error) {
 	if cfg.TUN.Address == "" {
 		return nil, fmt.Errorf("tun-addr is required")
 	}
+	if ip, _, err := net.ParseCIDR(cfg.TUN.Address); err != nil || ip.To4() == nil {
+		return nil, fmt.Errorf("tun-addr must be an IPv4 address with a prefix, such as 10.7.0.2/24")
+	}
+	if cfg.ProfilePath != "" {
+		// The service runs as root: read only what an administrator put there.
+		resolved, err := filepath.EvalSymlinks(cfg.ProfilePath)
+		info, statErr := os.Stat(resolved)
+		if err != nil || statErr != nil || !info.Mode().IsRegular() || !strings.HasPrefix(resolved, profileDir) {
+			return nil, fmt.Errorf("profile-path must be a file in %s", profileDir)
+		}
+		cfg.ProfilePath = resolved
+	}
 	cfg.TUN.MTU = 1400
 	if mtu := get("tun-mtu"); mtu != "" {
 		if n, err := strconv.Atoi(mtu); err == nil {
 			cfg.TUN.MTU = n
 		}
 	}
-	if dns := get("dns"); dns != "" {
-		for _, d := range splitComma(dns) {
-			cfg.TUN.DNS = append(cfg.TUN.DNS, d)
+	cfg.TUN.DNS = strings.FieldsFunc(get("dns"), func(r rune) bool { return r == ',' || r == ';' || r == ' ' || r == '\t' })
+	// The kill switch blocks every resolver outside the tunnel.
+	if len(cfg.TUN.DNS) == 0 {
+		return nil, fmt.Errorf("dns is required: name a resolver reachable through the tunnel")
+	}
+	for _, d := range cfg.TUN.DNS {
+		if net.ParseIP(d).To4() == nil {
+			return nil, fmt.Errorf("dns: %q is not an IPv4 address", d)
 		}
 	}
 	cfg.ConnLifetimeSec = 90
@@ -107,48 +131,4 @@ func buildClientConfig(data, secrets map[string]string) (*clientConfig, error) {
 	}
 
 	return cfg, nil
-}
-
-func splitComma(s string) []string {
-	var out []string
-	for _, part := range splitOn(s, ',') {
-		if t := trimSpace(part); t != "" {
-			out = append(out, t)
-		}
-	}
-	return out
-}
-
-func splitOn(s string, sep rune) []string {
-	var parts []string
-	start := 0
-	for i, r := range s {
-		if r == sep {
-			parts = append(parts, s[start:i])
-			start = i + 1
-		}
-	}
-	return append(parts, s[start:])
-}
-
-func trimSpace(s string) string {
-	return trimLeft(trimRight(s))
-}
-
-func trimLeft(s string) string {
-	for i, r := range s {
-		if r != ' ' && r != '\t' {
-			return s[i:]
-		}
-	}
-	return ""
-}
-
-func trimRight(s string) string {
-	for i := len(s) - 1; i >= 0; i-- {
-		if s[i] != ' ' && s[i] != '\t' {
-			return s[:i+1]
-		}
-	}
-	return ""
 }

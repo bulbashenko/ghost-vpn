@@ -78,7 +78,12 @@ Flags:
 }
 
 func writeKeyFile(path, contents string, mode os.FileMode) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode)
+	flags := os.O_WRONLY | os.O_CREATE | os.O_TRUNC
+	if mode == 0o600 {
+		// An existing file keeps its own mode, which may let others read it.
+		flags = os.O_WRONLY | os.O_CREATE | os.O_EXCL
+	}
+	f, err := os.OpenFile(path, flags, mode)
 	if err != nil {
 		return fmt.Errorf("open %s: %w", path, err)
 	}
