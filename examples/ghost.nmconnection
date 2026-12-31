@@ -31,7 +31,7 @@ fingerprint=chrome
 # TUN MTU (default: 1400)
 # tun-mtu=1400
 # Comma-separated DNS servers routed through the tunnel
-# dns=1.1.1.1,8.8.8.8
+dns=1.1.1.1
 # Connection lifetime before rotation in seconds (default: 90, 0=disable)
 # conn-lifetime-sec=90
 
