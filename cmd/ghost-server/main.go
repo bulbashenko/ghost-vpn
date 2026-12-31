@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -34,6 +35,10 @@ import (
 // rotationGrace is how long a replaced session keeps working. It must be
 // longer than the 3 s the client keeps its own side open.
 const rotationGrace = 5 * time.Second
+
+// maxSessions bounds clients connected at once; each has at most one retiring
+// session on top.
+const maxSessions = 1024
 
 func main() {
 	var (
@@ -148,9 +153,23 @@ func main() {
 		logger.Error("parse subnet", "error", err)
 		os.Exit(1)
 	}
-	if err := tun.EnableIPForward(); err != nil {
+	if cfg.AllowPrivate {
+		logger.Warn("allow_private is set: clients can reach private networks and this host")
+		tun.CleanupFilter()
+	} else {
+		serverIP, _, _ := net.ParseCIDR(cfg.TUN.Address)
+		// Fail closed: forwarding without the filter exposes the networks around.
+		if err := tun.SetupFilter(tunDev.Name(), serverIP.String()); err != nil {
+			logger.Error("client filter", "error", err)
+			os.Exit(1)
+		}
+		defer tun.CleanupFilter()
+	}
+	restoreForward, err := tun.EnableIPForward()
+	if err != nil {
 		logger.Warn("ip forwarding", "error", err)
 	}
+	defer restoreForward()
 	if err := tun.SetupNAT(subnet); err != nil {
 		logger.Warn("NAT setup", "error", err)
 	}
@@ -195,6 +214,7 @@ func main() {
 	// At most one per key, so reconnecting fast cannot pile up old sessions.
 	retiringSessions := make(map[string]*serverSession)
 	var sessionSeq uint64
+	var freshness auth.Freshness
 
 	// Auth callback for the camouflage layer.
 	onAuth := func(msg1 []byte) ([]byte, io.ReadWriteCloser, error) {
@@ -203,7 +223,7 @@ func main() {
 			return nil, nil, err
 		}
 
-		_, err = resp.ReadMessage(msg1)
+		payload, err := resp.ReadMessage(msg1)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -213,6 +233,15 @@ func main() {
 		// Check allowed clients list (skipped only when allow_all: true).
 		if !cfg.AllowAll && !allowedClients[clientPub] {
 			return nil, nil, fmt.Errorf("client not in allowed list")
+		}
+		if !freshness.Accept(clientPub, payload) {
+			return nil, nil, fmt.Errorf("replayed or outdated handshake")
+		}
+		sessionsMu.Lock()
+		full := activeSessions[clientPub] == nil && len(activeSessions) >= maxSessions
+		sessionsMu.Unlock()
+		if full {
+			return nil, nil, fmt.Errorf("session limit reached")
 		}
 
 		msg2, session, err := resp.WriteMessage(nil)
@@ -345,6 +374,10 @@ func main() {
 	defer stop()
 
 	srv := &http.Server{Handler: h2handler}
+	if err := camouflage.Configure(srv); err != nil {
+		logger.Error("http/2", "error", err)
+		os.Exit(1)
+	}
 	go func() {
 		<-ctx.Done()
 		logger.Info("shutting down")

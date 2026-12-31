@@ -180,13 +180,73 @@ func (d *Device) AddRoute(cidr string) error {
 	return nil
 }
 
-// EnableIPForward enables IPv4 forwarding (server side).
-func EnableIPForward() error {
+// EnableIPForward turns on IPv4 forwarding and returns a function that puts
+// the previous setting back.
+func EnableIPForward() (restore func(), err error) {
+	const key = "/proc/sys/net/ipv4/ip_forward"
+	before, _ := os.ReadFile(key)
 	out, err := exec.Command("sysctl", "-w", "net.ipv4.ip_forward=1").CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("tun: sysctl ip_forward: %s: %w", strings.TrimSpace(string(out)), err)
+		return func() {}, fmt.Errorf("tun: sysctl ip_forward: %s: %w", strings.TrimSpace(string(out)), err)
+	}
+	return func() {
+		if strings.TrimSpace(string(before)) == "0" {
+			_ = exec.Command("sysctl", "-w", "net.ipv4.ip_forward=0").Run()
+		}
+	}, nil
+}
+
+const (
+	forwardChain = "GHOST_FORWARD"
+	inputChain   = "GHOST_INPUT"
+)
+
+// privateNets are not reachable for clients unless the operator allows it.
+var privateNets = []string{
+	"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
+	"169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16",
+}
+
+// SetupFilter keeps clients away from private networks and each other, and
+// limits what they reach on the server to ping and DNS on serverIP. Nothing
+// outside can open connections to them.
+func SetupFilter(iface, serverIP string) error {
+	CleanupFilter()
+	rules := [][]string{
+		{"-N", forwardChain},
+		{"-A", forwardChain, "-i", iface, "-o", iface, "-j", "DROP"},
+	}
+	for _, n := range privateNets {
+		rules = append(rules, []string{"-A", forwardChain, "-i", iface, "-d", n, "-j", "DROP"})
+	}
+	rules = append(rules,
+		[]string{"-A", forwardChain, "-o", iface, "-m", "conntrack", "!", "--ctstate", "RELATED,ESTABLISHED", "-j", "DROP"},
+		[]string{"-N", inputChain},
+		[]string{"-A", inputChain, "-i", iface, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "RETURN"},
+		[]string{"-A", inputChain, "-i", iface, "-d", serverIP, "-p", "icmp", "-j", "RETURN"},
+		[]string{"-A", inputChain, "-i", iface, "-d", serverIP, "-p", "udp", "--dport", "53", "-j", "RETURN"},
+		[]string{"-A", inputChain, "-i", iface, "-d", serverIP, "-p", "tcp", "--dport", "53", "-j", "RETURN"},
+		[]string{"-A", inputChain, "-i", iface, "-j", "DROP"},
+		[]string{"-I", "FORWARD", "-j", forwardChain},
+		[]string{"-I", "INPUT", "-j", inputChain},
+	)
+	for _, r := range rules {
+		if out, err := exec.Command("iptables", r...).CombinedOutput(); err != nil {
+			CleanupFilter()
+			return fmt.Errorf("tun: iptables %v: %s: %w", r, strings.TrimSpace(string(out)), err)
+		}
 	}
 	return nil
+}
+
+// CleanupFilter removes the rules of SetupFilter, also those of an earlier run.
+func CleanupFilter() {
+	for chain, parent := range map[string]string{forwardChain: "FORWARD", inputChain: "INPUT"} {
+		for exec.Command("iptables", "-D", parent, "-j", chain).Run() == nil {
+		}
+		_ = exec.Command("iptables", "-F", chain).Run()
+		_ = exec.Command("iptables", "-X", chain).Run()
+	}
 }
 
 // SetupNAT configures iptables MASQUERADE for the tunnel subnet.

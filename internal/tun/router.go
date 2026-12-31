@@ -355,6 +355,7 @@ func (r *TunRouter) Bridge(owner string, seq uint64, stream *mux.Stream) error {
 	// stream → TUN: read mux stream and write IP packets to TUN.
 	go func() {
 		buf := make([]byte, mux.MaxPayload)
+		warned := false
 		for {
 			n, err := stream.Read(buf)
 			if err != nil {
@@ -373,14 +374,11 @@ func (r *TunRouter) Bridge(owner string, seq uint64, stream *mux.Stream) error {
 				continue // spoofed source
 			}
 			if !isValidIPPacket(pkt) {
-				hdr := pkt
-				if len(hdr) > 32 {
-					hdr = hdr[:32]
+				// Once per session, so a client cannot flood the log.
+				if !warned {
+					warned = true
+					slog.Warn("tun router: dropping non-IP packets from stream", "client_pubkey", owner)
 				}
-				slog.Warn("tun router: dropping non-IP packet from stream",
-					"len", n,
-					"hex", hex.EncodeToString(hdr),
-				)
 				continue
 			}
 			if _, err := r.dev.Write(pkt); err != nil {
