@@ -304,7 +304,8 @@ func (r *TunRouter) unregister(ipKey string, rt *route) {
 // source are dropped. seq orders the sessions of one client. Bridge blocks until the session ends and returns the
 // first error (nil on clean EOF).
 func (r *TunRouter) Bridge(owner string, seq uint64, stream *mux.Stream) error {
-	first := make([]byte, r.dev.MTU()+100)
+	// The peer's MTU may be larger than ours, so size buffers for any frame.
+	first := make([]byte, mux.MaxPayload)
 	var srcKey string
 	for {
 		n, err := stream.Read(first[:cap(first)])
@@ -353,7 +354,7 @@ func (r *TunRouter) Bridge(owner string, seq uint64, stream *mux.Stream) error {
 
 	// stream → TUN: read mux stream and write IP packets to TUN.
 	go func() {
-		buf := make([]byte, r.dev.MTU()+100)
+		buf := make([]byte, mux.MaxPayload)
 		for {
 			n, err := stream.Read(buf)
 			if err != nil {

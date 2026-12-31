@@ -74,6 +74,38 @@ func GatewayFromAddress(addr string) (string, error) {
 	return gw.String(), nil
 }
 
+// AnnouncePacket returns an ICMP echo reply from the client's TUN address to
+// the server's. The kernel ignores a reply nobody asked for, but the server
+// learns from its source address where to send traffic for this client.
+func AnnouncePacket(addr string) ([]byte, error) {
+	ip, _, err := net.ParseCIDR(addr)
+	if err != nil {
+		return nil, fmt.Errorf("tun: parse CIDR %s: %w", addr, err)
+	}
+	gw, err := GatewayFromAddress(addr)
+	if err != nil {
+		return nil, err
+	}
+	src, dst := ip.To4(), net.ParseIP(gw).To4()
+	if src == nil || dst == nil {
+		return nil, fmt.Errorf("tun: %s is not an IPv4 address", addr)
+	}
+	pkt := []byte{
+		0x45, 0, 0, 28, 0, 0, 0x40, 0, 64, 1, 0, 0, // IPv4, 28 bytes, DF, TTL 64, ICMP
+		src[0], src[1], src[2], src[3],
+		dst[0], dst[1], dst[2], dst[3],
+		0, 0, 0xff, 0xff, 0, 0, 0, 0, // echo reply, id 0, seq 0
+	}
+	var sum uint32
+	for i := 0; i < 20; i += 2 {
+		sum += uint32(pkt[i])<<8 | uint32(pkt[i+1])
+	}
+	sum = sum>>16 + sum&0xffff
+	sum = ^(sum + sum>>16)
+	pkt[10], pkt[11] = byte(sum>>8), byte(sum)
+	return pkt, nil
+}
+
 // SetupRoutes configures the routing table for a VPN client:
 //  1. Saves the current default gateway.
 //  2. Adds a host route for serverIP via the original gateway (so the VPN

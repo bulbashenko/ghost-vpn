@@ -281,8 +281,7 @@ func main() {
 
 		// Two contexts:
 		//   dialCtx — short timeout, cancelled the moment establish()
-		//             returns; used ONLY for the TLS handshake which
-		//             must complete by then.
+		//             returns; bounds the TLS and Noise handshakes.
 		//   reqCtx  — derived from parent, lives as long as the session.
 		//             The HTTP/2 streaming POST that carries the tunnel
 		//             must NOT be tied to dialCtx, otherwise its body
@@ -301,6 +300,10 @@ func main() {
 		if err != nil {
 			return nil, fmt.Errorf("tls dial: %w", err)
 		}
+
+		// The request below runs on the long-lived context, so its handshake
+		// is bounded by closing the connection.
+		stopTimeout := context.AfterFunc(dialCtx, func() { conn.Close() })
 
 		state := conn.ConnectionState()
 		log.Info("tls connected",
@@ -337,6 +340,10 @@ func main() {
 			conn.Close()
 			return nil, fmt.Errorf("noise msg2: %w", err)
 		}
+		if !stopTimeout() {
+			tunnelCnn.Close()
+			return nil, fmt.Errorf("tunnel handshake: %w", dialCtx.Err())
+		}
 		log.Info("noise handshake complete")
 
 		// Wrap the tunnel byte stream in per-frame Noise AEAD. From this
@@ -363,6 +370,18 @@ func main() {
 			return nil, fmt.Errorf("open stream: %w", err)
 		}
 		log.Info("tunnel stream opened", "stream_id", stream.ID())
+
+		// The server routes traffic to the source address of the first packet
+		// it gets on a session. Without this, nothing reaches an idle client
+		// after a rotation.
+		if pkt, err := tun.AnnouncePacket(cfg.TUN.Address); err != nil {
+			log.Debug("announce skipped", "error", err)
+		} else if _, err := stream.Write(pkt); err != nil {
+			coalesced.Close()
+			tunnelCnn.Close()
+			conn.Close()
+			return nil, fmt.Errorf("announce address: %w", err)
+		}
 
 		// L5 shaper: profile-driven cover traffic and asymmetry padding.
 		// Mux already runs its own ping loop for liveness; the shaper's
@@ -476,7 +495,7 @@ func main() {
 	startStreamReader := func(s *tunnelSession) {
 		go func() {
 			defer logger.Debug("stream reader exit", "session", s.id)
-			buf := make([]byte, tunDev.MTU()+100)
+			buf := make([]byte, mux.MaxPayload) // the server's MTU may be larger than ours
 			for {
 				n, rerr := s.stream.Read(buf)
 				if rerr != nil {
