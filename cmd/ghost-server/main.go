@@ -31,6 +31,10 @@ import (
 	"github.com/bulbashenko/ghost/internal/version"
 )
 
+// rotationGrace is how long a replaced session keeps working. It must be
+// longer than the 3 s the client keeps its own side open.
+const rotationGrace = 5 * time.Second
+
 func main() {
 	var (
 		configPath  = flag.String("config", "/etc/ghost/server.yaml", "path to YAML config")
@@ -154,13 +158,15 @@ func main() {
 
 	// activeSessions maps client_pubkey → currently-active server session.
 	// When a new auth comes in from the same pubkey (because the client
-	// rotated its TCP/TLS connection for DPI evasion), we close the old
-	// session BEFORE starting the new one. Otherwise the old session's
-	// bridge goroutine keeps reading from the shared TUN device and steals
-	// reply packets from the new session — Helsinki→Moscow data path
-	// breaks 100%.
+	// rotated its TCP/TLS connection for DPI evasion), the old session stays
+	// open for rotationGrace: the client still sends on it until it gets our
+	// handshake reply, and still reads what is in flight. TunRouter sends
+	// replies to the new session from its first packet on.
 	type serverSession struct {
 		closeOnce sync.Once
+		// retire closes a replaced session, guarded by sessionsMu. Stopping it
+		// also releases the session it holds.
+		retire *time.Timer
 		coalesced *shaper.CoalescingConn
 		muxConn   *mux.Conn
 		shaperL5  *shaper.Shaper
@@ -185,6 +191,8 @@ func main() {
 
 	var sessionsMu sync.Mutex
 	activeSessions := make(map[string]*serverSession)
+	// At most one per key, so reconnecting fast cannot pile up old sessions.
+	retiringSessions := make(map[string]*serverSession)
 
 	// Auth callback for the camouflage layer.
 	onAuth := func(msg1 []byte) ([]byte, io.ReadWriteCloser, error) {
@@ -264,13 +272,24 @@ func main() {
 		// block authentication of other clients.
 		sessionsMu.Lock()
 		old := activeSessions[clientPub]
+		var stale *serverSession
+		if old != nil {
+			stale = retiringSessions[clientPub]
+			retiringSessions[clientPub] = old
+			old.retire = time.AfterFunc(rotationGrace, func() { closeSession(old) })
+			if stale != nil {
+				stale.retire.Stop()
+			}
+		}
 		activeSessions[clientPub] = newSess
 		sessionsMu.Unlock()
+		if stale != nil {
+			closeSession(stale)
+		}
 		if old != nil {
-			logger.Info("kicking previous session for client",
+			logger.Info("retiring previous session for client",
 				"client_pubkey", clientPub,
 			)
-			closeSession(old)
 		}
 
 		// When this session's mux dies (client disconnect, kicked, error),
