@@ -81,6 +81,7 @@ func NewConn(rw io.ReadWriter, isClient bool, onStream func(*Stream)) *Conn {
 func (c *Conn) pingLoop(interval, timeout time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	var writing atomic.Bool
 
 	for {
 		select {
@@ -89,9 +90,10 @@ func (c *Conn) pingLoop(interval, timeout time.Duration) {
 		case <-ticker.C:
 		}
 
-		// If the previous ping was never answered, the transport is dead.
+		// If the previous ping was never answered, the transport is dead. The
+		// same goes for one that is still not written, whatever the peer claims.
 		sent := c.pingSent.Load()
-		if age := time.Since(time.Unix(0, sent)); sent > c.lastPong.Load() && age > timeout {
+		if age := time.Since(time.Unix(0, sent)); (writing.Load() || sent > c.lastPong.Load()) && age > timeout {
 			c.closeErr = fmt.Errorf("mux: ping timeout (no echo for %s)", age.Round(time.Second))
 			_ = c.Close()
 			return
@@ -100,10 +102,12 @@ func (c *Conn) pingLoop(interval, timeout time.Duration) {
 		// On a dead link the write blocks behind queued data. Record the
 		// ping first and send it aside, so that it still counts as missed.
 		c.pingSent.Store(time.Now().UnixNano())
+		writing.Store(true)
 		go func() {
 			if err := c.SendPing(); err != nil {
 				_ = c.Close()
 			}
+			writing.Store(false)
 		}()
 	}
 }

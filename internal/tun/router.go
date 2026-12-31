@@ -171,7 +171,8 @@ type TunRouter struct {
 // route delivers packets to one Bridge. ch is never closed: readLoop may be
 // sending on it at any moment.
 type route struct {
-	ch chan []byte
+	ch  chan []byte
+	seq uint64 // of the session, higher is newer
 }
 
 // NewTunRouter creates a TunRouter and starts its single background TUN reader.
@@ -264,7 +265,10 @@ func (r *TunRouter) usable(ipKey string) bool {
 
 // register gives ipKey to owner. An owner keeps one address until the server
 // restarts, so another key cannot take it over, live or between reconnects.
-func (r *TunRouter) register(owner, ipKey string) (*route, error) {
+//
+// The route goes to the newest session: a late first packet on a session that
+// was already replaced must not take it back.
+func (r *TunRouter) register(owner, ipKey string, seq uint64) (*route, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if other, taken := r.ipOwner[ipKey]; taken && other != owner {
@@ -277,8 +281,10 @@ func (r *TunRouter) register(owner, ipKey string) (*route, error) {
 		return nil, fmt.Errorf("tun router: client already holds %s", net.IP(held))
 	}
 	r.ownerIP[owner], r.ipOwner[ipKey] = ipKey, owner
-	rt := &route{ch: make(chan []byte, tunWriteQueue)}
-	r.routes[ipKey] = rt
+	rt := &route{ch: make(chan []byte, tunWriteQueue), seq: seq}
+	if cur := r.routes[ipKey]; cur == nil || cur.seq <= seq {
+		r.routes[ipKey] = rt
+	}
 	return rt, nil
 }
 
@@ -295,9 +301,9 @@ func (r *TunRouter) unregister(ipKey string, rt *route) {
 // Bridge bridges a mux stream bidirectionally through the TUN device for the
 // client identified by owner (its static public key). The client's TUN IP is
 // the source of its first acceptable IPv4 packet; later packets with another
-// source are dropped. Bridge blocks until the session ends and returns the
+// source are dropped. seq orders the sessions of one client. Bridge blocks until the session ends and returns the
 // first error (nil on clean EOF).
-func (r *TunRouter) Bridge(owner string, stream *mux.Stream) error {
+func (r *TunRouter) Bridge(owner string, seq uint64, stream *mux.Stream) error {
 	first := make([]byte, r.dev.MTU()+100)
 	var srcKey string
 	for {
@@ -314,7 +320,7 @@ func (r *TunRouter) Bridge(owner string, stream *mux.Stream) error {
 
 	// Register this client before forwarding the first packet so that any
 	// immediate reply from the TUN side lands in our channel.
-	rt, err := r.register(owner, srcKey)
+	rt, err := r.register(owner, srcKey, seq)
 	if err != nil {
 		return err
 	}

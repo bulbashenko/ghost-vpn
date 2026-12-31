@@ -31,7 +31,7 @@ func TestBridgeDropsSpoofedSource(t *testing.T) {
 	c := mux.NewConn(struct {
 		io.Reader
 		io.Writer
-	}{in, io.Discard}, false, func(s *mux.Stream) { _ = r.Bridge("alice", s) })
+	}{in, io.Discard}, false, func(s *mux.Stream) { _ = r.Bridge("alice", 0, s) })
 	defer c.Close()
 
 	enc := mux.NewEncoder(peer)

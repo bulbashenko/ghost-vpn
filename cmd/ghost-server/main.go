@@ -167,6 +167,7 @@ func main() {
 		// retire closes a replaced session, guarded by sessionsMu. Stopping it
 		// also releases the session it holds.
 		retire *time.Timer
+		seq    uint64 // order of activation, see TunRouter.Bridge
 		coalesced *shaper.CoalescingConn
 		muxConn   *mux.Conn
 		shaperL5  *shaper.Shaper
@@ -193,6 +194,7 @@ func main() {
 	activeSessions := make(map[string]*serverSession)
 	// At most one per key, so reconnecting fast cannot pile up old sessions.
 	retiringSessions := make(map[string]*serverSession)
+	var sessionSeq uint64
 
 	// Auth callback for the camouflage layer.
 	onAuth := func(msg1 []byte) ([]byte, io.ReadWriteCloser, error) {
@@ -242,9 +244,10 @@ func main() {
 			MaxPaddedSize: 1450,
 			CoverInterval: 25 * time.Second,
 		})
+		newSess := &serverSession{}
 		muxConn := mux.NewConn(coalesced, false, func(s *mux.Stream) {
 			logger.Debug("tunnel stream opened", "stream_id", s.ID())
-			if err := tunRouter.Bridge(clientPub, s); err != nil {
+			if err := tunRouter.Bridge(clientPub, newSess.seq, s); err != nil {
 				logger.Warn("bridge ended", "client_pubkey", clientPub, "error", err)
 			}
 			// Nobody reads the stream any more: drop it so data cannot pile up.
@@ -259,15 +262,9 @@ func main() {
 		})
 		sh.Start()
 
-		newSess := &serverSession{
-			coalesced: coalesced,
-			muxConn:   muxConn,
-			shaperL5:  sh,
-			pipe1R:    pipe1R,
-			pipe1W:    pipe1W,
-			pipe2R:    pipe2R,
-			pipe2W:    pipe2W,
-		}
+		newSess.coalesced, newSess.muxConn, newSess.shaperL5 = coalesced, muxConn, sh
+		newSess.pipe1R, newSess.pipe1W = pipe1R, pipe1W
+		newSess.pipe2R, newSess.pipe2W = pipe2R, pipe2W
 		// Swap under the lock, close outside it: one slow session must never
 		// block authentication of other clients.
 		sessionsMu.Lock()
@@ -276,11 +273,20 @@ func main() {
 		if old != nil {
 			stale = retiringSessions[clientPub]
 			retiringSessions[clientPub] = old
-			old.retire = time.AfterFunc(rotationGrace, func() { closeSession(old) })
+			old.retire = time.AfterFunc(rotationGrace, func() {
+				sessionsMu.Lock()
+				if retiringSessions[clientPub] == old {
+					delete(retiringSessions, clientPub)
+				}
+				sessionsMu.Unlock()
+				closeSession(old)
+			})
 			if stale != nil {
 				stale.retire.Stop()
 			}
 		}
+		sessionSeq++
+		newSess.seq = sessionSeq // no stream exists before onAuth returns
 		activeSessions[clientPub] = newSess
 		sessionsMu.Unlock()
 		if stale != nil {
