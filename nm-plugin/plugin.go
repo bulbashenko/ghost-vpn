@@ -3,8 +3,8 @@
 // It registers on the system D-Bus as org.freedesktop.NetworkManager.ghost and
 // implements the org.freedesktop.NetworkManager.VPN.Plugin interface. When NM
 // calls Connect(), the plugin writes a temporary config file and launches
-// ghost-client as a subprocess. Once the TUN interface appears, it emits the
-// Ip4Config and Config signals so NM can configure routing and DNS.
+// ghost-client as a subprocess. Once ghost-client reports that the tunnel is
+// up, it emits the Config and Ip4Config signals so NM can configure DNS.
 package ghostnm
 
 import (
@@ -53,6 +53,7 @@ type Plugin struct {
 	mu          sync.Mutex
 	state       uint32
 	proc        *exec.Cmd
+	exited      chan struct{} // closed when proc has exited
 	cfgTmp      string
 	cancelWatch context.CancelFunc // cancels the watchTunAndReport goroutine
 }
@@ -137,17 +138,32 @@ func (h *vpnHandler) Connect(connection map[string]map[string]dbus.Variant, _ ma
 	f.Close()
 	h.p.cfgTmp = f.Name()
 
+	readyR, readyW, err := os.Pipe()
+	if err != nil {
+		os.Remove(h.p.cfgTmp)
+		h.p.cfgTmp = ""
+		return dbusErr("ready pipe: " + err.Error())
+	}
 	ghostBin := findGhostClient()
-	cmd := exec.Command(ghostBin, "-config", h.p.cfgTmp)
+	cmd := exec.Command(ghostBin, "-config", h.p.cfgTmp, "-ready-fd", "3")
 	cmd.Stdout = os.Stderr
 	cmd.Stderr = os.Stderr
+	cmd.ExtraFiles = []*os.File{readyW} // descriptor 3 in ghost-client
 
-	if startErr := cmd.Start(); startErr != nil {
+	startErr := cmd.Start()
+	readyW.Close()
+	if startErr != nil {
+		readyR.Close()
 		os.Remove(h.p.cfgTmp)
 		h.p.cfgTmp = ""
 		return dbusErr("start ghost-client: " + startErr.Error())
 	}
-	h.p.proc = cmd
+	exited := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(exited)
+	}()
+	h.p.proc, h.p.exited = cmd, exited
 	h.p.emitState(stateStarting)
 
 	tunName := cfg.TUN.Name
@@ -157,7 +173,7 @@ func (h *vpnHandler) Connect(connection map[string]map[string]dbus.Variant, _ ma
 
 	ctx, cancel := context.WithCancel(context.Background())
 	h.p.cancelWatch = cancel
-	go h.p.watchTunAndReport(ctx, cmd, tunName, cfg.TUN.Address, cfg.TUN.DNS, cfg.ServerAddr)
+	go h.p.watchTunAndReport(ctx, cmd, exited, readyR, tunName, cfg.TUN.Address, cfg.TUN.DNS, cfg.ServerAddr)
 	return nil
 }
 
@@ -192,9 +208,9 @@ func (h *vpnHandler) Disconnect() *dbus.Error {
 
 	if h.p.proc != nil && h.p.proc.Process != nil {
 		_ = h.p.proc.Process.Signal(syscall.SIGTERM)
-		proc := h.p.proc
+		exited := h.p.exited
 		go func() {
-			_ = proc.Wait()
+			<-exited
 			h.p.mu.Lock()
 			h.p.cleanup()
 			h.p.emitState(stateStopped)
@@ -255,35 +271,32 @@ func (p *Plugin) cleanup() {
 	p.proc = nil
 }
 
-// watchTunAndReport waits for the TUN device to appear (max 30 s), then
-// emits the Config and Ip4Config signals that NM needs to configure routing.
+// readyTimeout is longer than ghost-client needs to give up on a server.
+const readyTimeout = 45 * time.Second
+
+// watchTunAndReport waits until ghost-client writes to ready, then emits the
+// Config and Ip4Config signals that NM needs to configure routing.
 // ctx is cancelled by Disconnect() to abort the goroutine before it can emit
 // StateStarted after a disconnect has already been signalled.
-func (p *Plugin) watchTunAndReport(ctx context.Context, cmd *exec.Cmd, tunName, tunAddr string, dns []string, serverAddr string) {
-	deadline := time.Now().Add(30 * time.Second)
-	var found bool
-	for !found && time.Now().Before(deadline) {
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(500 * time.Millisecond):
-		}
-		if _, err := net.InterfaceByName(tunName); err == nil {
-			found = true
-		}
-	}
-
-	if !found {
-		p.log.Error("TUN device did not appear", "name", tunName)
-		p.mu.Lock()
+func (p *Plugin) watchTunAndReport(ctx context.Context, cmd *exec.Cmd, exited <-chan struct{}, ready *os.File, tunName, tunAddr string, dns []string, serverAddr string) {
+	defer ready.Close()
+	_ = ready.SetReadDeadline(time.Now().Add(readyTimeout))
+	// The read ends without data when ghost-client exits.
+	if n, err := ready.Read(make([]byte, 1)); n == 0 {
 		_ = cmd.Process.Signal(syscall.SIGTERM)
+		<-exited
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if ctx.Err() != nil {
+			return // Disconnect reports the state
+		}
+		p.log.Error("ghost-client did not connect", "error", err)
+		_ = p.conn.Emit(objectPath, vpnIface+".Failure", failureConnectFailed)
 		p.cleanup()
 		p.emitState(stateStopped)
-		p.mu.Unlock()
-		_ = p.conn.Emit(objectPath, vpnIface+".Failure", failureConnectFailed)
 		return
 	}
-	p.log.Info("TUN up", "name", tunName)
+	p.log.Info("tunnel up", "name", tunName)
 
 	// Check if Disconnect() was already called while we were waiting.
 	select {
@@ -371,7 +384,7 @@ func (p *Plugin) watchTunAndReport(ctx context.Context, cmd *exec.Cmd, tunName, 
 	p.mu.Unlock()
 
 	// Block until ghost-client exits.
-	_ = cmd.Wait()
+	<-exited
 
 	p.mu.Lock()
 	defer p.mu.Unlock()

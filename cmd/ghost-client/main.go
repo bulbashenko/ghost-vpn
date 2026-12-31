@@ -113,6 +113,7 @@ func main() {
 		configPath  = flag.String("config", "/etc/ghost/client.yaml", "path to YAML config")
 		showVersion = flag.Bool("version", false, "print version and exit")
 		logLevel    = flag.String("log-level", "info", "log level: debug, info, warn, error")
+		readyFD     = flag.Int("ready-fd", 0, "write a line to this file descriptor once the tunnel is up (used by the NetworkManager plugin)")
 	)
 	flag.Parse()
 
@@ -418,6 +419,11 @@ func main() {
 		"session", sess.id,
 		"rotation_sec", cfg.ConnLifetime(),
 	)
+	if *readyFD > 0 {
+		f := os.NewFile(uintptr(*readyFD), "ready")
+		_, _ = f.WriteString("ready\n")
+		_ = f.Close()
+	}
 
 	// TUN → active stream pipeline. Split into two goroutines with a
 	// bounded packet channel between them so that TUN.Read is never
