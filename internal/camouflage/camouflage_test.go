@@ -56,11 +56,11 @@ func TestRouter_NonTunnelPathFallback(t *testing.T) {
 	}{
 		{"GET", "/"},
 		{"GET", "/index.html"},
-		{"GET", TunnelPath},       // GET, not POST → fallback
-		{"PUT", TunnelPath},       // PUT, not POST → fallback
-		{"POST", "/other"},        // wrong path → fallback
-		{"GET", "/api/v1/data"},   // similar but different path
-		{"DELETE", TunnelPath},    // wrong method
+		{"GET", TunnelPath},     // GET, not POST → fallback
+		{"PUT", TunnelPath},     // PUT, not POST → fallback
+		{"POST", "/other"},      // wrong path → fallback
+		{"GET", "/api/v1/data"}, // similar but different path
+		{"DELETE", TunnelPath},  // wrong method
 	}
 
 	for _, p := range paths {

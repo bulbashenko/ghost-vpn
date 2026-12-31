@@ -225,7 +225,7 @@ func TestBurst_InitialBurst(t *testing.T) {
 
 func TestBurst_BurstExhaustion(t *testing.T) {
 	bc := NewBurstController(
-		profile.Histogram{Bins: []profile.Bin{{V: 3, W: 1}}}, // burst of 3
+		profile.Histogram{Bins: []profile.Bin{{V: 3, W: 1}}},  // burst of 3
 		profile.Histogram{Bins: []profile.Bin{{V: 50, W: 1}}}, // 50ms gap
 	)
 

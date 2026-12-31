@@ -18,11 +18,11 @@ import (
 // Sampler draws random values from an empirical histogram distribution.
 // Each call to Sample() returns a value sampled proportional to bin weights.
 type Sampler struct {
-	bins    []profile.Bin
-	cumul   []float64 // cumulative weight thresholds
-	total   float64
-	rng     *rand.Rand
-	jitter  bool // if true, add uniform jitter within bin spacing
+	bins   []profile.Bin
+	cumul  []float64 // cumulative weight thresholds
+	total  float64
+	rng    *rand.Rand
+	jitter bool // if true, add uniform jitter within bin spacing
 }
 
 // NewSampler creates a sampler from a histogram. If jitter is true, sampled

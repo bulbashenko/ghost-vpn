@@ -42,7 +42,17 @@ func helloID(fp Fingerprint) utls.ClientHelloID {
 	case FingerprintSafariAuto:
 		return utls.HelloSafari_Auto
 	case FingerprintRandomized:
-		return utls.HelloRandomized
+		// The tunnel needs TLS 1.3 and HTTP/2, which HelloRandomized leaves
+		// out most of the time. It also picks groups and key shares apart,
+		// and the handshake fails when X25519MLKEM768 is in only one of them.
+		// Fix these and randomize the rest.
+		weights := utls.DefaultWeights
+		weights.TLSVersMax_Set_VersionTLS13 = 1
+		weights.CurveIDs_Append_X25519 = 1
+		weights.KeyShare_Append_RandomGroups = 1
+		id := utls.HelloRandomizedALPN
+		id.Weights = &weights
+		return id
 	default:
 		return utls.HelloChrome_Auto
 	}

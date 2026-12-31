@@ -3,7 +3,10 @@ package transport
 import (
 	"crypto/tls"
 	"fmt"
+	"log/slog"
 	"net"
+	"os"
+	"sync"
 	"time"
 )
 
@@ -14,6 +17,7 @@ type ListenerConfig struct {
 
 	// CertFile and KeyFile are paths to the PEM-encoded TLS certificate and
 	// private key (typically from Let's Encrypt via certbot or acme.sh).
+	// They are read again when they change, so a renewal needs no restart.
 	CertFile string
 	KeyFile  string
 
@@ -64,11 +68,11 @@ func Listen(cfg *ListenerConfig) (net.Listener, error) {
 	if len(cfg.Certificates) > 0 {
 		tlsCfg.Certificates = cfg.Certificates
 	} else if cfg.CertFile != "" && cfg.KeyFile != "" {
-		cert, err := tls.LoadX509KeyPair(cfg.CertFile, cfg.KeyFile)
-		if err != nil {
+		r := &certReloader{certFile: cfg.CertFile, keyFile: cfg.KeyFile}
+		if err := r.load(); err != nil {
 			return nil, fmt.Errorf("transport: load cert: %w", err)
 		}
-		tlsCfg.Certificates = []tls.Certificate{cert}
+		tlsCfg.GetCertificate = r.get
 	} else {
 		return nil, fmt.Errorf("transport: either Certificates or CertFile+KeyFile required")
 	}
@@ -88,6 +92,41 @@ func Listen(cfg *ListenerConfig) (net.Listener, error) {
 	// Wrap with TLS.
 	tlsLn := tls.NewListener(ln, tlsCfg)
 	return tlsLn, nil
+}
+
+// certReloader serves a certificate from disk and follows its changes.
+type certReloader struct {
+	certFile, keyFile string
+
+	mu      sync.Mutex
+	cert    *tls.Certificate
+	modTime time.Time // of certFile when cert was loaded
+}
+
+func (r *certReloader) load() error {
+	info, err := os.Stat(r.certFile)
+	if err != nil {
+		return err
+	}
+	cert, err := tls.LoadX509KeyPair(r.certFile, r.keyFile)
+	if err != nil {
+		return err
+	}
+	r.cert, r.modTime = &cert, info.ModTime()
+	return nil
+}
+
+func (r *certReloader) get(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if info, err := os.Stat(r.certFile); err == nil && !info.ModTime().Equal(r.modTime) {
+		// The two files change one after the other, so a load can fail in
+		// between. Keep the old pair and try again on the next handshake.
+		if err := r.load(); err != nil {
+			slog.Warn("reload certificate", "error", err)
+		}
+	}
+	return r.cert, nil
 }
 
 // keepAliveListener wraps a net.Listener to set TCP keepalive on accepted

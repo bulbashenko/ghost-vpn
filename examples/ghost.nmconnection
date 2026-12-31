@@ -13,31 +13,31 @@ service-type=org.freedesktop.NetworkManager.ghost
 
 # ── Required settings ──────────────────────────────────────────────────────
 # Server host:port
-data.server-addr=intra.bulbashenko.com:443
+server-addr=example.com:443
 # Server's static Noise IK public key (from ghost-tools keygen on the server)
-data.server-public-key=aPF/hKUwTGHBvreA15TModSpbt93epCdI2ic8vzWDzU=
+server-public-key=SERVER_PUBLIC_KEY_HERE
 # TUN address assigned to this client
-data.tun-addr=10.7.0.2/24
+tun-addr=10.7.0.2/24
 
 # ── Optional settings ──────────────────────────────────────────────────────
 # SNI override (defaults to host part of server-addr)
-# data.sni=intra.bulbashenko.com
+# sni=example.com
 # CDN front host (domain fronting)
-# data.front-host=
+# front-host=
 # TLS fingerprint: chrome (default), firefox, safari, random
-data.fingerprint=chrome
+fingerprint=chrome
 # TUN device name (default: ghost0)
-# data.tun-name=ghost0
+# tun-name=ghost0
 # TUN MTU (default: 1400)
-# data.tun-mtu=1400
+# tun-mtu=1400
 # Comma-separated DNS servers routed through the tunnel
-# data.dns=1.1.1.1,8.8.8.8
+# dns=1.1.1.1,8.8.8.8
 # Connection lifetime before rotation in seconds (default: 90, 0=disable)
-# data.conn-lifetime-sec=90
+# conn-lifetime-sec=90
 
 [vpn-secrets]
 # Client's private Noise IK key (from ghost-tools keygen)
-private-key=vc0uyhTsbu9Awlq3yKEwQ+7q5qP8zuPSgeIyIpawCDs=
+private-key=YOUR_CLIENT_PRIVATE_KEY_HERE
 
 [ipv4]
 method=auto
