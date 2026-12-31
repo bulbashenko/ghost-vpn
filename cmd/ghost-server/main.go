@@ -166,8 +166,8 @@ func main() {
 		closeOnce sync.Once
 		// retire closes a replaced session, guarded by sessionsMu. Stopping it
 		// also releases the session it holds.
-		retire *time.Timer
-		seq    uint64 // order of activation, see TunRouter.Bridge
+		retire    *time.Timer
+		seq       uint64 // order of activation, see TunRouter.Bridge
 		coalesced *shaper.CoalescingConn
 		muxConn   *mux.Conn
 		shaperL5  *shaper.Shaper
@@ -364,7 +364,7 @@ type pipeReadWriter struct {
 }
 
 func (p *pipeReadWriter) Read(b []byte) (int, error)  { return p.r.Read(b) }
-func (p *pipeReadWriter) Write(b []byte) (int, error)  { return p.w.Write(b) }
+func (p *pipeReadWriter) Write(b []byte) (int, error) { return p.w.Write(b) }
 func (p *pipeReadWriter) Close() error {
 	if c, ok := p.r.(io.Closer); ok {
 		c.Close()

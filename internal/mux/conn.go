@@ -37,8 +37,8 @@ type Conn struct {
 	onStream func(*Stream)
 	handlers int // running onStream calls, guarded by streamMu
 
-	done     chan struct{}
-	closeErr error
+	done      chan struct{}
+	closeErr  error
 	closeOnce sync.Once
 
 	// lastPong is updated (atomically) whenever a PING echo arrives.

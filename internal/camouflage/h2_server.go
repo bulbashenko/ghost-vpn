@@ -36,7 +36,7 @@ func NewServer(cfg *ServerConfig) http.Handler {
 	h2srv := &http2.Server{
 		// Match nginx/cloudflare defaults to avoid HTTP/2 fingerprinting.
 		MaxConcurrentStreams: 128,
-		MaxReadFrameSize:    1 << 14, // 16KB, HTTP/2 default
+		MaxReadFrameSize:     1 << 14, // 16KB, HTTP/2 default
 	}
 
 	handler := cfg.Handler
