@@ -309,6 +309,18 @@ func main() {
 		}
 		log.Info("tunnel stream opened", "stream_id", stream.ID())
 
+		// The server routes traffic to the source address of the first packet
+		// it gets on a session. Without this, nothing reaches an idle client
+		// after a rotation.
+		if pkt, err := tun.AnnouncePacket(cfg.TUN.Address); err != nil {
+			log.Debug("announce skipped", "error", err)
+		} else if _, err := stream.Write(pkt); err != nil {
+			coalesced.Close()
+			tunnelCnn.Close()
+			conn.Close()
+			return nil, fmt.Errorf("announce address: %w", err)
+		}
+
 		// L5 shaper: profile-driven cover traffic and asymmetry padding.
 		// Mux already runs its own ping loop for liveness; the shaper's
 		// keepalive is redundant but harmless and runs at the same 30s
