@@ -13,6 +13,7 @@ package profile
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 )
 
@@ -67,9 +68,18 @@ type Bin struct {
 
 // Load reads a profile from a JSON file.
 func Load(path string) (*Profile, error) {
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("profile: read %s: %w", path, err)
+	}
+	defer f.Close()
+	const maxSize = 1 << 20
+	data, err := io.ReadAll(io.LimitReader(f, maxSize+1))
+	if err != nil {
+		return nil, fmt.Errorf("profile: read %s: %w", path, err)
+	}
+	if len(data) > maxSize {
+		return nil, fmt.Errorf("profile: %s is larger than %d bytes", path, maxSize)
 	}
 	var p Profile
 	if err := json.Unmarshal(data, &p); err != nil {
