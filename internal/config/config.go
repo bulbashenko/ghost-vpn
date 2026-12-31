@@ -132,16 +132,13 @@ func (c *ClientConfig) FrontHostOrSNI() string {
 	return addr
 }
 
-// ConnLifetime returns the configured rotation interval, or the default
-// 90s if unset. Returns 0 if rotation is explicitly disabled.
+// defaultConnLifetimeSec applies when the config does not set conn_lifetime_sec.
+const defaultConnLifetimeSec = 90
+
+// ConnLifetime returns the rotation interval in seconds. 0 means that
+// rotation is disabled.
 func (c *ClientConfig) ConnLifetime() int {
-	if c.ConnLifetimeSec < 0 {
-		return 0 // explicit disable
-	}
-	if c.ConnLifetimeSec == 0 {
-		return 90
-	}
-	return c.ConnLifetimeSec
+	return max(c.ConnLifetimeSec, 0)
 }
 
 // TUNConfig configures the tunnel network interface.
@@ -203,7 +200,7 @@ func LoadClient(path string) (*ClientConfig, error) {
 	if err != nil {
 		return nil, fmt.Errorf("config: read %s: %w", path, err)
 	}
-	var cfg ClientConfig
+	cfg := ClientConfig{ConnLifetimeSec: defaultConnLifetimeSec}
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		return nil, fmt.Errorf("config: parse %s: %w", path, err)
 	}
