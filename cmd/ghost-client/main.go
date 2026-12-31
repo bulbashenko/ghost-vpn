@@ -258,6 +258,17 @@ func main() {
 		logger.Info("kill switch enabled", "server_ip", serverHost)
 	}
 
+	// The default route moves into the tunnel, so IPv6 would go around it.
+	if cfg.TUN.AutoRoutes && !cfg.TUN.KillSwitch {
+		tun.UnblockIPv6() // a killed run leaves its rules
+		if err := tun.BlockIPv6(tunDev.Name()); err != nil {
+			logger.Error("block ipv6", "error", err)
+			fatal()
+		}
+		defer tun.UnblockIPv6()
+		cleanups = append(cleanups, tun.UnblockIPv6)
+	}
+
 	// Auto routes: add host route to VPN server via original GW, then set
 	// default route through the TUN interface.
 	if cfg.TUN.AutoRoutes {
@@ -388,11 +399,11 @@ func main() {
 			return nil, fmt.Errorf("announce address: %w", err)
 		}
 
-		// L5 shaper: keepalive pings. Asymmetry padding is not wired up (no
-		// byte counts are recorded), so it does not hide the traffic ratio.
+		// L5 shaper: keepalive pings and optional padding.
 		sh := shaper.New(muxConn, &shaper.Config{
 			Profile: prof,
 			Enabled: true,
+			Padding: cfg.Padding,
 		})
 		sh.Start()
 

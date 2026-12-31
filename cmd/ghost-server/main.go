@@ -302,6 +302,8 @@ func main() {
 		sh := shaper.New(muxConn, &shaper.Config{
 			Profile: prof,
 			Enabled: true,
+			Padding: cfg.Padding,
+			Server:  true,
 		})
 		sh.Start()
 

@@ -46,6 +46,30 @@ type Conn struct {
 	// echoes. Both are in Unix nanoseconds.
 	lastPong atomic.Int64
 	pingSent atomic.Int64
+
+	traffic *countingRW
+}
+
+type countingRW struct {
+	rw             io.ReadWriter
+	sent, received atomic.Int64
+}
+
+func (c *countingRW) Read(p []byte) (int, error) {
+	n, err := c.rw.Read(p)
+	c.received.Add(int64(n))
+	return n, err
+}
+
+func (c *countingRW) Write(p []byte) (int, error) {
+	n, err := c.rw.Write(p)
+	c.sent.Add(int64(n))
+	return n, err
+}
+
+// Traffic returns the bytes sent and received over the transport.
+func (c *Conn) Traffic() (sent, received int64) {
+	return c.traffic.sent.Load(), c.traffic.received.Load()
 }
 
 // NewConn creates a multiplexed connection over the given transport.
@@ -53,9 +77,11 @@ type Conn struct {
 //   - isClient: true for the client side (odd stream IDs), false for server (even)
 //   - onStream: called when the peer opens a new stream (may be nil)
 func NewConn(rw io.ReadWriter, isClient bool, onStream func(*Stream)) *Conn {
+	traffic := &countingRW{rw: rw}
 	c := &Conn{
-		enc:      NewEncoder(rw),
-		dec:      NewDecoder(rw),
+		traffic:  traffic,
+		enc:      NewEncoder(traffic),
+		dec:      NewDecoder(traffic),
 		isClient: isClient,
 		streams:  make(map[uint32]*Stream),
 		onStream: onStream,

@@ -287,7 +287,10 @@ editor_update_connection(NMVpnEditor *iface, NMConnection *conn, GError **error)
              (int)gtk_spin_button_get_value(GTK_SPIN_BUTTON(self->conn_lifetime)));
     nm_setting_vpn_add_data_item(s, "conn-lifetime-sec", buf);
 
-    /* Secret — NM stores this in the keyring via its secret agent */
+    /* Owned by the user's secret agent: kept in the keyring, not in the
+     * system connection file. ghost-auth-dialog hands it back. */
+    nm_setting_set_secret_flags(NM_SETTING(s), "private-key",
+                                NM_SETTING_SECRET_FLAG_AGENT_OWNED, NULL);
     nm_setting_vpn_add_secret(s, "private-key", privkey);
 
     return TRUE;

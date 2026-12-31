@@ -1,7 +1,7 @@
 package camouflage
 
 import (
-	"bytes"
+	"encoding/base64"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -72,109 +72,46 @@ func Serve(ln net.Listener, handler http.Handler) error {
 
 // TunnelHandler processes authenticated tunnel requests (POST /api/v1/stream).
 //
-// The handshake flow:
-//  1. Client sends Noise IK msg1 in the request body
-//  2. Server reads msg1, verifies authentication
-//  3. If auth fails → return fallback-like response (constant-time path)
-//  4. If auth succeeds → respond with Noise IK msg2, then bidirectional
-//     DATA frames carry tunnel traffic
-//
 // AuthFunc is called with the request body (Noise msg1). It returns:
 //   - resp: the Noise msg2 response bytes (nil on auth failure)
 //   - conn: a bidirectional stream for tunnel data (nil on auth failure)
 //   - err: non-nil on auth failure
 type AuthFunc func(msg1 []byte) (resp []byte, conn io.ReadWriteCloser, err error)
 
-// handshakeWait is how long a POST may take to deliver msg1 before it is
-// treated like any other request.
-const handshakeWait = 3 * time.Second
+// handshakeCookie carries Noise msg1. It is in the headers so that a request
+// can be told apart, or handed to the fallback, without waiting for its body.
+const handshakeCookie = "session"
 
-// maxHandshake is well above a Noise IK msg1 and small enough to buffer.
-const maxHandshake = 4096
+// maxHandshake is well above a Noise IK msg1.
+const maxHandshake = 512
 
-type handshakePeek struct {
-	consumed []byte // everything read from the body
-	msg1     []byte // nil if the body does not start with a handshake
-}
-
-func peekHandshake(body io.Reader) (p handshakePeek) {
-	var prefix [2]byte
-	n, err := io.ReadFull(body, prefix[:])
-	p.consumed = append(p.consumed, prefix[:n]...)
+func handshakeFrom(r *http.Request) []byte {
+	c, err := r.Cookie(handshakeCookie)
+	if err != nil || len(c.Value) > base64.RawURLEncoding.EncodedLen(maxHandshake) {
+		return nil
+	}
+	msg1, err := base64.RawURLEncoding.DecodeString(c.Value)
 	if err != nil {
-		return p
+		return nil
 	}
-	size := int(binary.BigEndian.Uint16(prefix[:]))
-	if size == 0 || size > maxHandshake {
-		return p
-	}
-	msg := make([]byte, size)
-	n, err = io.ReadFull(body, msg)
-	p.consumed = append(p.consumed, msg[:n]...)
-	if err == nil {
-		p.msg1 = msg
-	}
-	return p
-}
-
-// pendingBody is a request body whose first bytes are still being peeked.
-type pendingBody struct {
-	peeked <-chan handshakePeek
-	body   io.Reader
-	all    io.Reader
-}
-
-func (b *pendingBody) Read(p []byte) (int, error) {
-	if b.all == nil {
-		b.all = io.MultiReader(bytes.NewReader((<-b.peeked).consumed), b.body)
-	}
-	return b.all.Read(p)
+	return msg1
 }
 
 // TunnelHandler returns an http.Handler that performs the Noise IK handshake
-// and, on success, bridges the HTTP/2 stream to the tunnel. On auth failure,
-// the request is forwarded to the fallback handler (constant-time: same code
-// path, same response timing).
+// and, on success, bridges the HTTP/2 stream to the tunnel. Every other request
+// goes to the fallback untouched.
 //
-// The handshake uses length-prefixed framing (L3 envelope):
-//
-//	Client → Server: [uint16BE len][msg1 bytes]  ... then raw tunnel data
+//	Client → Server: msg1 in the handshake cookie, then raw tunnel data
 //	Server → Client: [uint16BE len][msg2 bytes]  ... then raw tunnel data
-//
-// onAuth is called with the raw Noise msg1. If it returns an error, the
-// fallback handler is invoked instead — the active prober sees the same
-// response it would get for any random POST to the fallback site.
 func TunnelHandler(onAuth AuthFunc, fallback http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body := r.Body
-		peeked := make(chan handshakePeek, 1)
-		go func() { peeked <- peekHandshake(body) }()
-
-		var p handshakePeek
-		select {
-		case p = <-peeked:
-		case <-time.After(handshakeWait):
-			// A real site does not wait for this long: hand the request over.
-			r.Body = io.NopCloser(&pendingBody{peeked: peeked, body: body})
+		msg1 := handshakeFrom(r)
+		if msg1 == nil {
 			fallback.ServeHTTP(w, r)
 			return
 		}
-		// restore gives the fallback the request as it arrived.
-		restore := func() { r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(p.consumed), body)) }
-		if p.msg1 == nil {
-			restore()
-			fallback.ServeHTTP(w, r)
-			return
-		}
-
-		resp, tunnel, authErr := onAuth(p.msg1)
+		resp, tunnel, authErr := onAuth(msg1)
 		if authErr != nil {
-			// Auth failed — restore the bytes we consumed (length prefix
-			// + msg1) and fall through to fallback. The prober receives
-			// the same response a random POST would get from the real
-			// website, so this branch is indistinguishable from "GHOST
-			// server is just a reverse proxy".
-			restore()
 			fallback.ServeHTTP(w, r)
 			return
 		}
@@ -206,24 +143,6 @@ func TunnelHandler(onAuth AuthFunc, fallback http.Handler) http.Handler {
 			bridge(r.Body, w, tunnel, func() { _ = rc.SetWriteDeadline(time.Now()) })
 		}
 	})
-}
-
-// parseLengthPrefixed extracts a [uint16BE length][payload] message from a
-// pre-buffered byte slice. Returns the payload bytes (no copy) or an error
-// if buf is too short or the length prefix is invalid. Used by TunnelHandler
-// to peek at the request body without consuming it from the stream.
-func parseLengthPrefixed(buf []byte) ([]byte, error) {
-	if len(buf) < 2 {
-		return nil, fmt.Errorf("buffer too short for length prefix")
-	}
-	n := binary.BigEndian.Uint16(buf[:2])
-	if n == 0 {
-		return nil, fmt.Errorf("zero-length message")
-	}
-	if int(n) > len(buf)-2 {
-		return nil, fmt.Errorf("declared length %d exceeds available %d", n, len(buf)-2)
-	}
-	return buf[2 : 2+n], nil
 }
 
 // readLengthPrefixed reads a [uint16BE length][payload] message.

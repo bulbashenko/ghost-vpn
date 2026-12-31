@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"encoding/binary"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"net"
@@ -81,18 +81,8 @@ func Handshake(ctx context.Context, conn net.Conn, cfg *ClientConfig, msg1 []byt
 		return nil, nil, fmt.Errorf("camouflage: h2 transport: %w", err)
 	}
 
-	// Use a pipe for the request body: we write length-prefixed msg1 now,
-	// and raw tunnel data later. The pipe stays open for the tunnel lifetime.
+	// The request body carries tunnel data for as long as the tunnel lives.
 	pr, pw := io.Pipe()
-
-	// Write length-prefixed msg1 as the initial request body content.
-	go func() {
-		var lenBuf [2]byte
-		binary.BigEndian.PutUint16(lenBuf[:], uint16(len(msg1)))
-		_, _ = pw.Write(lenBuf[:])
-		_, _ = pw.Write(msg1)
-		// Don't close pw — it stays open for tunnel data.
-	}()
 
 	req, err := http.NewRequestWithContext(ctx, TunnelMethod, cfg.serverURL(), pr)
 	if err != nil {
@@ -121,6 +111,7 @@ func Handshake(ctx context.Context, conn net.Conn, cfg *ClientConfig, msg1 []byt
 	req.Header.Set("Sec-Ch-Ua-Platform", `"Windows"`)
 	req.Header.Set("Origin", "https://"+cfg.Host)
 	req.Header.Set("Referer", "https://"+cfg.Host+"/")
+	req.AddCookie(&http.Cookie{Name: handshakeCookie, Value: base64.RawURLEncoding.EncodeToString(msg1)})
 
 	// Send request and read response.
 	client := &http.Client{

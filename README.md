@@ -95,14 +95,17 @@ By default clients cannot reach the server's private networks, each other, or
 services of the server other than ping and DNS on its tunnel address. Set
 `allow_private: true` in the server config to lift this.
 
-Upgrading from 0.2.0: update the clients first. A new client works with an old
-server, an old client is refused by a new one. The server leaves IPv4
-forwarding enabled when it stops.
+Upgrading from 0.3.0 or older: update the server and all clients together,
+they do not talk across this version. The server leaves IPv4 forwarding enabled
+when it stops.
+
+`padding: true` on either side sends extra bytes to make the traffic ratio look
+more like browsing, at most 64 KiB every 5 s. Off by default.
 
 Keep config files private (`chmod 600`): they hold private keys. The client
 tunnels IPv4 only. With `kill_switch: true` other traffic, IPv6 included, is
-blocked; without it IPv6 and DNS may leave outside the tunnel. This applies to
-NetworkManager profiles too. The server refuses a handshake it has already
+blocked. With `auto_routes: true` IPv6 is blocked too; with neither, IPv6 and
+DNS may leave outside the tunnel. The server refuses a handshake it has already
 seen; after a server restart a captured one can be replayed once.
 
 ### 3. Client config

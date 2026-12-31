@@ -182,12 +182,9 @@ func EnableKillSwitch(tunIface, serverIP string) error {
 	}
 
 	// Also block IPv6 to prevent IPv6 leak.
-	// Without IPv6 in the kernel there is nothing to block.
-	if addrs, _ := os.ReadFile("/proc/net/if_inet6"); len(addrs) > 0 {
-		if err := enableIPv6Block(tunIface); err != nil {
-			_ = DisableKillSwitch()
-			return err
-		}
+	if err := BlockIPv6(tunIface); err != nil {
+		_ = DisableKillSwitch()
+		return err
 	}
 
 	return nil
@@ -201,13 +198,18 @@ func DisableKillSwitch() error {
 	}
 	_ = exec.Command("iptables", "-F", killSwitchChain).Run()
 	_ = exec.Command("iptables", "-X", killSwitchChain).Run()
-	disableIPv6Block()
+	UnblockIPv6()
 	return nil
 }
 
 const ipv6BlockChain = "GHOST_IPV6_BLOCK"
 
-func enableIPv6Block(tunIface string) error {
+// BlockIPv6 drops outgoing IPv6 outside the tunnel, which carries IPv4 only.
+func BlockIPv6(tunIface string) error {
+	// Without IPv6 in the kernel there is nothing to block.
+	if addrs, _ := os.ReadFile("/proc/net/if_inet6"); len(addrs) == 0 {
+		return nil
+	}
 	_ = exec.Command("ip6tables", "-N", ipv6BlockChain).Run()
 	_ = exec.Command("ip6tables", "-F", ipv6BlockChain).Run()
 
@@ -218,18 +220,19 @@ func enableIPv6Block(tunIface string) error {
 	}
 	for _, r := range rules {
 		if out, err := exec.Command("ip6tables", r...).CombinedOutput(); err != nil {
-			disableIPv6Block()
+			UnblockIPv6()
 			return fmt.Errorf("tun: ip6tables %v: %s: %w", r, strings.TrimSpace(string(out)), err)
 		}
 	}
 	if out, err := exec.Command("ip6tables", "-I", "OUTPUT", "-j", ipv6BlockChain).CombinedOutput(); err != nil {
-		disableIPv6Block()
+		UnblockIPv6()
 		return fmt.Errorf("tun: ip6tables -I OUTPUT: %s: %w", strings.TrimSpace(string(out)), err)
 	}
 	return nil
 }
 
-func disableIPv6Block() {
+// UnblockIPv6 removes the rules of BlockIPv6.
+func UnblockIPv6() {
 	for exec.Command("ip6tables", "-D", "OUTPUT", "-j", ipv6BlockChain).Run() == nil {
 	}
 	_ = exec.Command("ip6tables", "-F", ipv6BlockChain).Run()

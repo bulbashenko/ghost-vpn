@@ -10,6 +10,8 @@ docs/
 .env.local
 
 # Build artifacts
+/nm-plugin-gtk/*.so
+/nm-plugin-gtk/ghost-auth-dialog
 /bin/
 /nm-ghost-service
 *.exe
