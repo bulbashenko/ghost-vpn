@@ -100,7 +100,8 @@ func AnnouncePacket(addr string) ([]byte, error) {
 	for i := 0; i < 20; i += 2 {
 		sum += uint32(pkt[i])<<8 | uint32(pkt[i+1])
 	}
-	sum = ^(sum>>16 + sum&0xffff)
+	sum = sum>>16 + sum&0xffff
+	sum = ^(sum + sum>>16)
 	pkt[10], pkt[11] = byte(sum>>8), byte(sum)
 	return pkt, nil
 }
@@ -187,7 +188,9 @@ func EnableKillSwitch(tunIface, serverIP string) error {
 // DisableKillSwitch removes the GHOST_KILL_SWITCH iptables chain and the IPv6
 // block. Safe to call when the kill switch was never enabled.
 func DisableKillSwitch() error {
-	_ = exec.Command("iptables", "-D", "OUTPUT", "-j", killSwitchChain).Run()
+	// Delete every jump: an earlier run may have left its own.
+	for exec.Command("iptables", "-D", "OUTPUT", "-j", killSwitchChain).Run() == nil {
+	}
 	_ = exec.Command("iptables", "-F", killSwitchChain).Run()
 	_ = exec.Command("iptables", "-X", killSwitchChain).Run()
 	disableIPv6Block()
@@ -219,7 +222,8 @@ func enableIPv6Block(tunIface string) error {
 }
 
 func disableIPv6Block() {
-	_ = exec.Command("ip6tables", "-D", "OUTPUT", "-j", ipv6BlockChain).Run()
+	for exec.Command("ip6tables", "-D", "OUTPUT", "-j", ipv6BlockChain).Run() == nil {
+	}
 	_ = exec.Command("ip6tables", "-F", ipv6BlockChain).Run()
 	_ = exec.Command("ip6tables", "-X", ipv6BlockChain).Run()
 }

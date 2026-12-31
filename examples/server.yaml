@@ -16,6 +16,10 @@ allowed_clients:
   # - "CLIENT_PUBLIC_KEY_1"
   # - "CLIENT_PUBLIC_KEY_2"
 
+# Optional: pin a tunnel address to a client key.
+# client_ips:
+#   "CLIENT_PUBLIC_KEY_1": "10.7.0.2"
+
 # allow_all: true  # Uncomment to accept any authenticated client (testing only)
 
 # Fallback target: unauthenticated requests are reverse-proxied here.
