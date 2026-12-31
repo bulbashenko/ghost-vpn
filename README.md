@@ -101,9 +101,9 @@ forwarding enabled when it stops.
 
 Keep config files private (`chmod 600`): they hold private keys. The client
 tunnels IPv4 only. With `kill_switch: true` other traffic, IPv6 included, is
-blocked; without it IPv6 and DNS may leave outside the tunnel. The server
-refuses replayed handshakes by the client's clock, so a clock set back keeps a
-client out until it catches up or the server restarts.
+blocked; without it IPv6 and DNS may leave outside the tunnel. This applies to
+NetworkManager profiles too. The server refuses a handshake it has already
+seen; after a server restart a captured one can be replayed once.
 
 ### 3. Client config
 
