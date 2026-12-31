@@ -7,4 +7,4 @@ const Version = "0.3.0"
 
 // Protocol is the wire-protocol version GHOST speaks.
 // Bumped on any breaking change to frame format or handshake.
-const Protocol uint8 = 1
+const Protocol uint8 = 2

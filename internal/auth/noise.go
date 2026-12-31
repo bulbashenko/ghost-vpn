@@ -21,7 +21,8 @@ var CipherSuite = noise.NewCipherSuite(noise.DH25519, noise.CipherChaChaPoly, no
 // It binds the handshake to the protocol version and rejects clients that
 // disagree on the wire format. Bumped on any breaking change.
 //
-// The byte 0x01 here matches version.Protocol.
+// Protocol 2 added a timestamp to msg1 and kept this value, so that a server
+// can still read an old client's msg1 and log why it is refused.
 var HandshakePrologue = []byte("ghost-v1")
 
 // Initiator drives the client side of the IK handshake.

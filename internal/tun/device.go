@@ -180,78 +180,93 @@ func (d *Device) AddRoute(cidr string) error {
 	return nil
 }
 
-// EnableIPForward turns on IPv4 forwarding and returns a function that puts
-// the previous setting back.
-func EnableIPForward() (restore func(), err error) {
-	const key = "/proc/sys/net/ipv4/ip_forward"
-	before, _ := os.ReadFile(key)
+// EnableIPForward turns on IPv4 forwarding. It stays on after the server stops:
+// Docker and others may have come to rely on it meanwhile.
+func EnableIPForward() error {
 	out, err := exec.Command("sysctl", "-w", "net.ipv4.ip_forward=1").CombinedOutput()
 	if err != nil {
-		return func() {}, fmt.Errorf("tun: sysctl ip_forward: %s: %w", strings.TrimSpace(string(out)), err)
+		return fmt.Errorf("tun: sysctl ip_forward: %s: %w", strings.TrimSpace(string(out)), err)
 	}
-	return func() {
-		if strings.TrimSpace(string(before)) == "0" {
-			_ = exec.Command("sysctl", "-w", "net.ipv4.ip_forward=0").Run()
-		}
-	}, nil
+	return nil
 }
-
-const (
-	forwardChain = "GHOST_FORWARD"
-	inputChain   = "GHOST_INPUT"
-)
 
 // privateNets are not reachable for clients unless the operator allows it.
 var privateNets = []string{
 	"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
-	"169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16",
+	"169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24", "192.168.0.0/16",
+	"198.18.0.0/15",
+	"168.63.129.16/32", // Azure platform services
+}
+
+// filterRule runs iptables on the mangle table. Its chains see a packet before
+// the filter table does, so an ACCEPT that Docker, ufw or libvirt later put
+// ahead of our jump cannot override a DROP here.
+func filterRule(args ...string) error {
+	args = append([]string{"-w", "10", "-t", "mangle"}, args...)
+	if out, err := exec.Command("iptables", args...).CombinedOutput(); err != nil {
+		return fmt.Errorf("tun: iptables %v: %s: %w", args, strings.TrimSpace(string(out)), err)
+	}
+	return nil
+}
+
+// Chains carry the interface name, so servers on one host keep their own.
+func filterChains(iface string) (forward, input string) {
+	return "GHOST_FWD_" + iface, "GHOST_IN_" + iface
 }
 
 // SetupFilter keeps clients away from private networks and each other, and
 // limits what they reach on the server to ping and DNS on serverIP. Nothing
 // outside can open connections to them.
 func SetupFilter(iface, serverIP string) error {
-	CleanupFilter()
+	CleanupFilter(iface)
+	fwd, in := filterChains(iface)
 	rules := [][]string{
-		{"-N", forwardChain},
-		{"-A", forwardChain, "-i", iface, "-o", iface, "-j", "DROP"},
+		{"-N", fwd},
+		{"-A", fwd, "-i", iface, "-o", iface, "-j", "DROP"},
+	}
+	// A resolver on serverIP may be a container behind a DNAT rule.
+	for _, p := range []string{"udp", "tcp"} {
+		rules = append(rules, []string{"-A", fwd, "-i", iface, "-p", p, "-m", "conntrack",
+			"--ctorigdst", serverIP, "--ctorigdstport", "53", "-j", "RETURN"})
 	}
 	for _, n := range privateNets {
-		rules = append(rules, []string{"-A", forwardChain, "-i", iface, "-d", n, "-j", "DROP"})
+		rules = append(rules, []string{"-A", fwd, "-i", iface, "-d", n, "-j", "DROP"})
 	}
 	rules = append(rules,
-		[]string{"-A", forwardChain, "-o", iface, "-m", "conntrack", "!", "--ctstate", "RELATED,ESTABLISHED", "-j", "DROP"},
-		[]string{"-N", inputChain},
-		[]string{"-A", inputChain, "-i", iface, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "RETURN"},
-		[]string{"-A", inputChain, "-i", iface, "-d", serverIP, "-p", "icmp", "-j", "RETURN"},
-		[]string{"-A", inputChain, "-i", iface, "-d", serverIP, "-p", "udp", "--dport", "53", "-j", "RETURN"},
-		[]string{"-A", inputChain, "-i", iface, "-d", serverIP, "-p", "tcp", "--dport", "53", "-j", "RETURN"},
-		[]string{"-A", inputChain, "-i", iface, "-j", "DROP"},
-		[]string{"-I", "FORWARD", "-j", forwardChain},
-		[]string{"-I", "INPUT", "-j", inputChain},
+		[]string{"-A", fwd, "-o", iface, "-m", "conntrack", "!", "--ctstate", "RELATED,ESTABLISHED", "-j", "DROP"},
+		[]string{"-N", in},
+		[]string{"-A", in, "-i", iface, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "RETURN"},
+		[]string{"-A", in, "-i", iface, "-d", serverIP, "-p", "icmp", "-j", "RETURN"},
+		[]string{"-A", in, "-i", iface, "-d", serverIP, "-p", "udp", "--dport", "53", "-j", "RETURN"},
+		[]string{"-A", in, "-i", iface, "-d", serverIP, "-p", "tcp", "--dport", "53", "-j", "RETURN"},
+		[]string{"-A", in, "-i", iface, "-j", "DROP"},
+		[]string{"-I", "FORWARD", "-j", fwd},
+		[]string{"-I", "INPUT", "-j", in},
 	)
 	for _, r := range rules {
-		if out, err := exec.Command("iptables", r...).CombinedOutput(); err != nil {
-			CleanupFilter()
-			return fmt.Errorf("tun: iptables %v: %s: %w", r, strings.TrimSpace(string(out)), err)
+		if err := filterRule(r...); err != nil {
+			CleanupFilter(iface)
+			return err
 		}
 	}
 	return nil
 }
 
 // CleanupFilter removes the rules of SetupFilter, also those of an earlier run.
-func CleanupFilter() {
-	for chain, parent := range map[string]string{forwardChain: "FORWARD", inputChain: "INPUT"} {
-		for exec.Command("iptables", "-D", parent, "-j", chain).Run() == nil {
+func CleanupFilter(iface string) {
+	fwd, in := filterChains(iface)
+	for chain, parent := range map[string]string{fwd: "FORWARD", in: "INPUT"} {
+		for filterRule("-D", parent, "-j", chain) == nil {
 		}
-		_ = exec.Command("iptables", "-F", chain).Run()
-		_ = exec.Command("iptables", "-X", chain).Run()
+		_ = filterRule("-F", chain)
+		_ = filterRule("-X", chain)
 	}
 }
 
 // SetupNAT configures iptables MASQUERADE for the tunnel subnet.
 func SetupNAT(tunSubnet string) error {
-	out, err := exec.Command("iptables", "-t", "nat", "-A", "POSTROUTING",
+	_ = CleanupNAT(tunSubnet) // a killed run leaves its rule behind
+	out, err := exec.Command("iptables", "-w", "10", "-t", "nat", "-A", "POSTROUTING",
 		"-s", tunSubnet, "-j", "MASQUERADE").CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("tun: iptables NAT %s: %s: %w", tunSubnet, strings.TrimSpace(string(out)), err)
@@ -261,8 +276,9 @@ func SetupNAT(tunSubnet string) error {
 
 // CleanupNAT removes the MASQUERADE rule.
 func CleanupNAT(tunSubnet string) error {
-	_ = exec.Command("iptables", "-t", "nat", "-D", "POSTROUTING",
-		"-s", tunSubnet, "-j", "MASQUERADE").Run()
+	for exec.Command("iptables", "-w", "10", "-t", "nat", "-D", "POSTROUTING",
+		"-s", tunSubnet, "-j", "MASQUERADE").Run() == nil {
+	}
 	return nil
 }
 

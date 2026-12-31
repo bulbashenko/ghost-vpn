@@ -124,6 +124,20 @@ func main() {
 	}
 	logger.Info("fallback target", "url", fb.Target().String())
 
+	// TLS listener, before anything on the host changes: a busy port or a bad
+	// certificate must not leave rules behind.
+	ln, err := transport.Listen(&transport.ListenerConfig{
+		ListenAddr: cfg.Listen,
+		CertFile:   cfg.CertFile,
+		KeyFile:    cfg.KeyFile,
+	})
+	if err != nil {
+		logger.Error("listen", "error", err)
+		os.Exit(1)
+	}
+	defer ln.Close()
+	logger.Info("listening", "addr", ln.Addr().String())
+
 	// TUN device.
 	tunDev, err := tun.New(&tun.Config{
 		Name:    cfg.TUN.Name,
@@ -155,7 +169,7 @@ func main() {
 	}
 	if cfg.AllowPrivate {
 		logger.Warn("allow_private is set: clients can reach private networks and this host")
-		tun.CleanupFilter()
+		tun.CleanupFilter(tunDev.Name())
 	} else {
 		serverIP, _, _ := net.ParseCIDR(cfg.TUN.Address)
 		// Fail closed: forwarding without the filter exposes the networks around.
@@ -163,13 +177,11 @@ func main() {
 			logger.Error("client filter", "error", err)
 			os.Exit(1)
 		}
-		defer tun.CleanupFilter()
+		defer tun.CleanupFilter(tunDev.Name())
 	}
-	restoreForward, err := tun.EnableIPForward()
-	if err != nil {
+	if err := tun.EnableIPForward(); err != nil {
 		logger.Warn("ip forwarding", "error", err)
 	}
-	defer restoreForward()
 	if err := tun.SetupNAT(subnet); err != nil {
 		logger.Warn("NAT setup", "error", err)
 	}
@@ -235,6 +247,8 @@ func main() {
 			return nil, nil, fmt.Errorf("client not in allowed list")
 		}
 		if !freshness.Accept(clientPub, payload) {
+			// Only an allowed key gets here, so this cannot be used to flood.
+			logger.Warn("handshake refused: replayed, or the client is older than the server", "client_pubkey", clientPub)
 			return nil, nil, fmt.Errorf("replayed or outdated handshake")
 		}
 		sessionsMu.Lock()
@@ -355,19 +369,6 @@ func main() {
 	h2handler := camouflage.NewServer(&camouflage.ServerConfig{
 		Handler: router,
 	})
-
-	// TLS listener.
-	ln, err := transport.Listen(&transport.ListenerConfig{
-		ListenAddr: cfg.Listen,
-		CertFile:   cfg.CertFile,
-		KeyFile:    cfg.KeyFile,
-	})
-	if err != nil {
-		logger.Error("listen", "error", err)
-		os.Exit(1)
-	}
-	defer ln.Close()
-	logger.Info("listening", "addr", ln.Addr().String())
 
 	// Graceful shutdown.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

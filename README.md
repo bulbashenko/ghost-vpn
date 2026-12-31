@@ -22,7 +22,7 @@ If anything other than a valid Ghost client connects — a scanner, a probe, a b
 
 ## Requirements
 
-- Go 1.25+
+- Go 1.27.5+
 - Linux (TUN interface, netlink). Cross-compile from macOS/Windows for the server.
 - A domain with a valid TLS certificate (Let's Encrypt works).
 
@@ -94,6 +94,10 @@ Give every client its own key and address.
 By default clients cannot reach the server's private networks, each other, or
 services of the server other than ping and DNS on its tunnel address. Set
 `allow_private: true` in the server config to lift this.
+
+Upgrading from 0.2.0: update the clients first. A new client works with an old
+server, an old client is refused by a new one. The server leaves IPv4
+forwarding enabled when it stops.
 
 Keep config files private (`chmod 600`): they hold private keys. The client
 tunnels IPv4 only. With `kill_switch: true` other traffic, IPv6 included, is

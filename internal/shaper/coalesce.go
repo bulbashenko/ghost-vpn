@@ -147,7 +147,7 @@ func (c *CoalescingConn) timerFlush() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.timer = nil
-	if c.closed {
+	if c.closed || c.failed != nil {
 		return
 	}
 	c.failed = c.flushLocked(false)
