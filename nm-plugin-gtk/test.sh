@@ -7,7 +7,7 @@ if [ -z "${IN_SESSION:-}" ]; then
 fi
 printf x | gnome-keyring-daemon --unlock --components=secrets >/dev/null
 
-run() { printf 'DATA_KEY=a\nDATA_VAL=b\n\n%sDONE\n\nQUIT\n\n' "$1" | ./ghost-auth-dialog -u test-uuid -n test -s ghost; }
+run() { printf 'DATA_KEY=a\nDATA_VAL=b\n\n%bDONE\n\nQUIT\n\n' "$1" | ./ghost-auth-dialog -u test-uuid -n test -s ghost; }
 check() { [ "$2" = "$(printf 'private-key\n%s' "$1")" ] || { echo "FAIL: $3: $2"; exit 1; }; }
 
 if run "" >/dev/null; then echo "FAIL: answered without a key"; exit 1; fi
