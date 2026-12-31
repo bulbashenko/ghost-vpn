@@ -226,8 +226,7 @@ func main() {
 
 		// Two contexts:
 		//   dialCtx — short timeout, cancelled the moment establish()
-		//             returns; used ONLY for the TLS handshake which
-		//             must complete by then.
+		//             returns; bounds the TLS and Noise handshakes.
 		//   reqCtx  — derived from parent, lives as long as the session.
 		//             The HTTP/2 streaming POST that carries the tunnel
 		//             must NOT be tied to dialCtx, otherwise its body
@@ -246,6 +245,10 @@ func main() {
 		if err != nil {
 			return nil, fmt.Errorf("tls dial: %w", err)
 		}
+
+		// The request below runs on the long-lived context, so its handshake
+		// is bounded by closing the connection.
+		stopTimeout := context.AfterFunc(dialCtx, func() { conn.Close() })
 
 		state := conn.ConnectionState()
 		log.Info("tls connected",
@@ -281,6 +284,10 @@ func main() {
 			tunnelCnn.Close()
 			conn.Close()
 			return nil, fmt.Errorf("noise msg2: %w", err)
+		}
+		if !stopTimeout() {
+			tunnelCnn.Close()
+			return nil, fmt.Errorf("tunnel handshake: %w", dialCtx.Err())
 		}
 		log.Info("noise handshake complete")
 
